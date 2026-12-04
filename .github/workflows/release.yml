@@ -1,0 +1,32 @@
+# Makes the GitHub Release of each version tag pushed here (v0.2.0): titled "<crate> <version>", its text that
+# version's section of CHANGELOG.md. The website and anyone watching the repository for releases follow Releases,
+# not tags. A tag that has a Release already is left as it is.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: the Release, from CHANGELOG.md
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=${TAG#v}
+          crate=$(sed -n 's/^name = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          awk -v v="## $version" '$0 == v {on = 1; next} /^## / {on = 0} on' CHANGELOG.md | sed -e '/./,$!d' > "$RUNNER_TEMP/notes.md"
+          if [ ! -s "$RUNNER_TEMP/notes.md" ]; then
+            echo "CHANGELOG.md has no section \"## $version\"" >&2
+            exit 1
+          fi
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "$TAG has a Release already"
+            exit 0
+          fi
+          gh release create "$TAG" --verify-tag --title "$crate $version" --notes-file "$RUNNER_TEMP/notes.md"

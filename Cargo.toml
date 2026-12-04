@@ -1,0 +1,42 @@
+[package]
+name = "tensmath-cuda"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.99"
+description = "tensmath on NVIDIA GPUs: model weights kept in GPU memory in their file's format, matrix products in both of tensmath's modes for every format, and the operations on rows, each the bits of tensmath's CPU definition."
+license = "MIT OR Apache-2.0"
+authors = ["Nick Reynolds (goldnode)"]
+repository = "https://github.com/tensmath/tensmath-cuda"
+homepage = "https://tensmath.org"
+readme = "README.md"
+# What a user of the published crate has no use for.
+exclude = [".gitea/", ".github/"]
+keywords = ["gguf", "quantization", "gpu", "llm", "tensor"]
+categories = ["mathematics", "science", "algorithms"]
+
+[dependencies]
+# The definitions these kernels give the bits of, and the formats' descriptions.
+tensmath = { version = "0.1.0" }
+# Opens the NVIDIA driver's library at run time (dlopen / LoadLibrary): building needs no CUDA toolkit, and a
+# program runs on a machine without a GPU (`driver`).
+libloading = "0.9"
+# IEEE half precision, for weights and values kept as F16.
+half = "2"
+# The standard logging facade: what was decided and what was recovered from, for the program to show or not.
+log = "0.4"
+# The error type's derive.
+thiserror = "2"
+
+[dev-dependencies]
+# The test that the compiled kernels (kernels/*.ptx) are those of the sources beside them.
+sha2 = "0.10"
+
+[lints.rust]
+missing_docs = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
