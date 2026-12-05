@@ -41,18 +41,54 @@ arch_of() {
 
 # The sources and the headers every source may include by name are in kernels/.
 KERNELS=$HERE/../kernels
-for source in "$KERNELS"/*.cu; do
-    ptx=${source%.cu}.ptx
+
+# compile <source> <ptx> <what it says it was made from> [--only=<format>]: one PTX file, with its two header lines.
+compile() {
+    source=$1
+    ptx=$2
+    made_from=$3
+    shift 3
     # NVRTC loads its builtins library (libnvrtc-builtins.so.12.0) from the library path.
     LD_LIBRARY_PATH="$(dirname "$NVRTC")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
         python3 -I "$HERE/compile_ptx.py" "$NVRTC" "$source" "$ptx.body" \
-        --gpu-architecture="$(arch_of "$source")" --fmad=false -default-device
+        --gpu-architecture="$(arch_of "$source")" --fmad=false -default-device "$@"
     {
         # The hash covers the headers too (in name order), which every source may include.
         echo "// source sha256: $(cat "$source" "$KERNELS"/*.cuh | sha256sum | cut -d' ' -f1)"
-        echo "// Made by tools/build_cuda_kernels.sh from $(basename "$source"). Do not edit; edit the source and run the script."
+        echo "// Made by tools/build_cuda_kernels.sh from $made_from. Do not edit; edit the source and run the script."
         cat "$ptx.body"
     } > "$ptx"
     rm -f "$ptx.body"
-    echo "wrote $ptx ($(wc -c < "$ptx") bytes, $(grep -c '^.visible .entry' "$ptx") kernels)"
+}
+
+# The formats a source has kernels for: those its lines that instantiate kernels name (an upper-case macro called
+# from the first column with the format first: tools/compile_ptx.py, `--only`), in the order they first appear.
+formats_of() {
+    sed -n 's/^[A-Z][A-Z0-9_]*(\([a-z0-9_]*\)[,)].*/\1/p' "$1" | awk '!seen[$0]++'
+}
+
+for source in "$KERNELS"/*.cu; do
+    name=$(basename "$source" .cu)
+    case "$name" in
+        # A file of kernels for each format (and linear.cu's `common`, the kernels of no format), each loaded when
+        # the library first needs it: all the formats in one file took the driver a minute to compile, the first
+        # time a program ran on a machine.
+        linear | mma)
+            rm -rf "${KERNELS:?}/$name" "$KERNELS/$name.ptx"
+            mkdir "$KERNELS/$name"
+            kernels=0
+            for format in $(formats_of "$source") $([ "$name" = linear ] && echo common); do
+                # 177: "declared but never referenced", which the other formats' helpers all are in a file of one.
+                compile "$source" "$KERNELS/$name/$format.ptx" "$name.cu (--only=$format)" "--only=$format" \
+                    --diag-suppress=177
+                kernels=$((kernels + $(grep -c '^.visible .entry' "$KERNELS/$name/$format.ptx")))
+            done
+            echo "wrote $KERNELS/$name/ ($(ls "$KERNELS/$name" | wc -l) files, $(cat "$KERNELS/$name"/*.ptx | wc -c) bytes, $kernels kernels)"
+            ;;
+        *)
+            ptx=${source%.cu}.ptx
+            compile "$source" "$ptx" "$name.cu"
+            echo "wrote $ptx ($(wc -c < "$ptx") bytes, $(grep -c '^.visible .entry' "$ptx") kernels)"
+            ;;
+    esac
 done

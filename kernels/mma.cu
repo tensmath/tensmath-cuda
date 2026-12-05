@@ -1,7 +1,8 @@
 // The fast mode's products for many tokens, on the tensor cores: weights and packed activations (llama.cpp's CPU arithmetic,
 // tensmath's src/packing.rs) multiplied as 8-bit integers by mma.sync, which needs sm_80 (RTX 30 series) or
-// later. `tools/build_cuda_kernels.sh` compiles this file for compute_80; the library loads it only where the
-// driver accepts it, and computes these products exactly otherwise.
+// later. `tools/build_cuda_kernels.sh` compiles this file for compute_80, once for each format, into
+// `mma/<format>.ptx` (as linear.cu, whose header says how and why); the library loads a format's file with its
+// other kernels, only where the driver accepts it, and computes these products exactly otherwise.
 //
 // THE RESULT IS DEFINED ELSEWHERE, AND THIS FILE MUST REPRODUCE IT BIT FOR BIT
 //

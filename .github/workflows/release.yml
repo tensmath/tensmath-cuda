@@ -1,10 +1,17 @@
 # Makes the GitHub Release of each version tag pushed here (v0.2.0): titled "<crate> <version>", its text that
 # version's section of CHANGELOG.md. The website and anyone watching the repository for releases follow Releases,
-# not tags. A tag that has a Release already is left as it is.
+# not tags. A tag that has a Release already is left as it is. For a tag whose push made none (GitHub sometimes skips
+# the run, as for the first push of an empty repository with its tag), run it by hand: Actions, "release", "Run
+# workflow", with the tag.
 name: release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The tag to make the Release of (v0.2.0)"
+        required: true
 permissions:
   contents: write
 jobs:
@@ -13,10 +20,12 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - name: the Release, from CHANGELOG.md
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           version=${TAG#v}
           crate=$(sed -n 's/^name = "\(.*\)"$/\1/p' Cargo.toml | head -1)

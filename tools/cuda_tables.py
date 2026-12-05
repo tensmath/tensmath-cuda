@@ -8,6 +8,12 @@ metadata`). They are written into iq.cuh, the header linear.cu and mma.cu includ
 `__device__` arrays in global memory (constant memory would serialise a warp whose threads read different entries,
 which is every read here).
 
+The kernels are compiled a format to a file (tools/compile_ptx.py, `--only`), and the compiler writes every table
+into every file, read or not (`static` does not change that): 124 KB of text in each of 48 files, 6 MB in all. So
+in such a file a table is whole only for the formats that read it (TABLES below names them), and one element for the
+rest, whose decoders still compile but are not in the file. A format that read a one-element table by mistake
+would decode other values, which the library's tests of every format's decoder and products would show.
+
 Usage (from the checkout):
 
     python3 -I tools/cuda_tables.py            rewrite the block (then run tools/build_cuda_kernels.sh)
@@ -26,15 +32,16 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CUDA = os.path.join(ROOT, "kernels", "iq.cuh")
 START = "// ---- generated from tensmath's src/generated/ggml_tables.rs"
 END = "// ---- end of generated tables"
-# The tables the decoders read, and their CUDA element types.
+# The tables the decoders read, their CUDA element types, and the formats whose kernels read each (linear.cu's and
+# mma.cu's names for them).
 TABLES = [
-    ("IQ2XXS_GRID", "u64"),
-    ("IQ2XS_GRID", "u64"),
-    ("IQ2S_GRID", "u64"),
-    ("IQ3XXS_GRID", "u32"),
-    ("IQ3S_GRID", "u32"),
-    ("IQ1S_GRID", "u64"),
-    ("KSIGNS_IQ2XS", "u8"),
+    ("IQ2XXS_GRID", "u64", ["iq2_xxs"]),
+    ("IQ2XS_GRID", "u64", ["iq2_xs"]),
+    ("IQ2S_GRID", "u64", ["iq2_s"]),
+    ("IQ3XXS_GRID", "u32", ["iq3_xxs"]),
+    ("IQ3S_GRID", "u32", ["iq3_s"]),
+    ("IQ1S_GRID", "u64", ["iq1_s", "iq1_m"]),
+    ("KSIGNS_IQ2XS", "u8", ["iq2_xxs", "iq2_xs", "iq3_xxs"]),
 ]
 # KVALUES_IQ4NL goes in as four constant words (below), which iq4nl_value reads with byte permutes.
 
@@ -72,15 +79,22 @@ def block():
     lines = [
         START + "; do not edit",
     ]
-    for name, ty in TABLES:
+    for name, ty, formats in TABLES:
         values = rust_table(text, name)
         suffix = "ull" if ty == "u64" else ("u" if ty == "u32" else "")
         cells = [v.replace("_", "") + suffix if v.startswith("0x") else v for v in values]
+        # In a file of one format's kernels (tools/compile_ptx.py, `--only`) the table is whole for the formats
+        # that read it, and one element for the others, whose decoders are compiled but left out of the file.
+        wanted = " || ".join(f"defined(TENSMATH_FORMAT_{f})" for f in formats)
+        lines.append(f"#if !defined(TENSMATH_ONE_FORMAT) || {wanted}")
         lines.append(f"__device__ const {ty} {name}[{len(values)}] = {{")
         per = 4 if ty == "u64" else (8 if ty == "u32" else 16)
         for i in range(0, len(cells), per):
             lines.append("    " + ", ".join(cells[i : i + per]) + ",")
         lines.append("};")
+        lines.append("#else")
+        lines.append(f"__device__ const {ty} {name}[1] = {{0}};")
+        lines.append("#endif")
     # KVALUES_IQ4NL as four words of bytes as well, for iq4nl_value (byte permutes, no memory read).
     kv = [int(v) & 255 for v in rust_table(text, "KVALUES_IQ4NL")]
     for w in range(4):

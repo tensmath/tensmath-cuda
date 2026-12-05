@@ -279,7 +279,7 @@ impl Gpu {
 
     /// Whether `count` values of the format `dtype` can be decoded on the GPU ([`Gpu::decode_stored`]).
     pub fn decodes(&self, dtype: DTypeId, count: usize) -> bool {
-        count > 0 && u32::try_from(count).is_ok() && self.kernels.contains_key(&dtype)
+        count > 0 && u32::try_from(count).is_ok() && self.supports(dtype)
     }
 
     /// Decodes whole rows of the format `dtype`, `bytes` as a file stores them, into `count` float32 values of
@@ -300,7 +300,7 @@ impl Gpu {
         at: usize,
     ) -> Result<()> {
         need(dst, at, count, 4)?;
-        let Some(kernels) = self.kernels.get(&dtype).filter(|_| self.decodes(dtype, count)) else {
+        let Some(kernels) = (if self.decodes(dtype, count) { self.kernels.get(dtype)? } else { None }) else {
             return Err(Error::Unsupported {
                 detail: format!("{count} values of {} are not decoded on the GPU", dtype.name()),
             });
@@ -1384,8 +1384,9 @@ impl Gpu {
     }
 
     /// The exact products of a mixture's experts for many tokens: those of experts with at least
-    /// `EXPERTS_EXACT_FROM_TOKENS` tokens by the exact float32 kernel, one launch each, the rest in one launch
-    /// (`linear_tiled_moe_<format>`): for each run `(e, first, m)` of `runs`, rows `row_offset .. row_offset +
+    /// `EXPERTS_EXACT_FROM_TOKENS` tokens by the exact float32 kernel, one launch each, the rest in a launch per
+    /// size of run (`linear_tiled_moe_<format>`, and `linear_tiled_moe2_<format>`, `4` and `8` for runs of at most
+    /// that many tokens): for each run `(e, first, m)` of `runs`, rows `row_offset .. row_offset +
     /// rows` of expert `e` (whose rows start at `e * expert_rows`) with rows `first .. first + m` of `x` (rows of
     /// the weights' width), written token by token into `dst`, row `first + t` of `ld` floats, as `v * scale +
     /// 0` when `affine` (the scale `scales[e]`, 1 without). The kernel reads the same runs from `table` (three
@@ -1489,36 +1490,77 @@ impl Gpu {
                 );
             }
         }
+        // Runs of few tokens take tiles of fewer tokens (the same sums: each pair of a row and a token is one
+        // warp's, its lanes' values in the order of the columns): a tile of 16 tokens for a run of 2 did 8 times the
+        // multiplications needed, and half its warps had none.
+        // Runs of a few tokens take tiles of as few tokens (linear.cu, linear_tiled_moe2_<format>, the DECISION
+        // there): the runs of each size class, smallest first, then those of more than 8 tokens on the tile of 16.
+        let class = |m: usize| match m {
+            0..=2 => 0,
+            3..=4 => 1,
+            5..=8 => 2,
+            _ => 3,
+        };
+        let mut counts = [0usize; 4];
+        for &(_, _, m) in runs {
+            counts[class(m)] += 1;
+        }
+        // The runs class by class in a table of our own where there is more than one class; else the caller's.
+        let own = if counts.iter().filter(|&&c| c > 0).count() > 1 {
+            let words: Vec<u8> = (0..4)
+                .flat_map(|c| runs.iter().filter(move |&&(_, _, m)| class(m) == c))
+                .flat_map(|&(e, first, m)| [e as u32, first as u32, m as u32])
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            let mut own = self.scratch.take(words.len())?;
+            self.device.upload(&words, own.buffer_mut(), 0)?;
+            Some(own)
+        } else {
+            None
+        };
+        let (table, runs_at) = match &own {
+            Some(own) => (own.buffer(), 0),
+            None => (table, runs_at),
+        };
         let scales_buffer = scales.map_or(x, |s| &s.buffer);
-        let mut arguments = [
-            KernelArg::In(weights.memory()),
-            KernelArg::U64(expert_rows as u64),
-            KernelArg::U64(row_offset as u64),
-            KernelArg::U64(weights.row_bytes as u64),
-            KernelArg::InAt(table, 4 * runs_at),
-            KernelArg::In(x),
-            KernelArg::Out(dst),
-            KernelArg::U64(ld as u64),
-            KernelArg::U32(u32_of(cols)?),
-            KernelArg::U32(u32_of(rows)?),
-            KernelArg::In(scales_buffer),
-            KernelArg::U32(u32::from(scales.is_some())),
-            KernelArg::U32(u32::from(affine)),
-        ];
-        let grid = [
-            u32_of(rows.div_ceil(super::TILE_ROWS))?,
-            u32_of(largest.div_ceil(super::TILE_TOKENS))?,
-            u32_of(runs.len())?,
-        ];
-        // SAFETY: linear_tiled_moe_<format>(const u8* w, u64 expert_rows, u64 row_offset, u64 row_bytes, const
-        // u32* runs, const float* x, float* y, u64 ld, u32 cols, u32 rows, const float* scales, u32 has_scales,
-        // u32 affine), grid (ceil(rows / TILE_ROWS), ceil(largest m / TILE_TOKENS), runs) of 32 * WARPS_TILED
-        // threads: block z reads run z of the table (the caller promises it holds `runs`, inside, checked above),
-        // rows e * expert_rows + row_offset .. + rows of the weights (inside: e < n_expert and n_expert *
-        // expert_rows rows fit, row_offset + rows <= expert_rows), rows first .. first + m of x (inside, checked
-        // above), writes y[(first + t) * ld + r] for t < m, r < rows <= ld (inside dst, checked above), and reads
-        // scales[e] only when has_scales (asserted long enough).
-        unsafe { weights.kernels.tiled_moe.launch(grid, [32 * super::WARPS_TILED as u32, 1, 1], &mut arguments) }?;
+        let mut start = 0;
+        for (c, &count) in counts.iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let (kernel, tile_rows, tile_tokens) = match c {
+                3 => (&weights.kernels.tiled_moe, super::TILE_ROWS, super::TILE_TOKENS),
+                _ => (&weights.kernels.tiled_moe_small[c], super::SMALL_TILE_ROWS, 2 << c),
+            };
+            let largest = runs.iter().filter(|&&(_, _, m)| class(m) == c).map(|&(_, _, m)| m).max().unwrap_or(0);
+            let mut arguments = [
+                KernelArg::In(weights.memory()),
+                KernelArg::U64(expert_rows as u64),
+                KernelArg::U64(row_offset as u64),
+                KernelArg::U64(weights.row_bytes as u64),
+                KernelArg::InAt(table, 4 * (runs_at + 3 * start)),
+                KernelArg::In(x),
+                KernelArg::Out(dst),
+                KernelArg::U64(ld as u64),
+                KernelArg::U32(u32_of(cols)?),
+                KernelArg::U32(u32_of(rows)?),
+                KernelArg::In(scales_buffer),
+                KernelArg::U32(u32::from(scales.is_some())),
+                KernelArg::U32(u32::from(affine)),
+            ];
+            let grid = [u32_of(rows.div_ceil(tile_rows))?, u32_of(largest.div_ceil(tile_tokens))?, u32_of(count)?];
+            // SAFETY: linear_tiled_moe_<format> and linear_tiled_moe2/4/8_<format>(const u8* w, u64 expert_rows,
+            // u64 row_offset, u64 row_bytes, const u32* runs, const float* x, float* y, u64 ld, u32 cols, u32 rows,
+            // const float* scales, u32 has_scales, u32 affine), grid (ceil(rows / tile rows), ceil(largest m / tile
+            // tokens), runs of the class) of 32 * WARPS_TILED threads (every tile's warps): block z reads run start
+            // + z of the table, which holds `runs` (the caller's promise, or ours; inside, checked above), rows e *
+            // expert_rows + row_offset .. + rows of the weights (inside: e < n_expert and n_expert * expert_rows
+            // rows fit, row_offset + rows <= expert_rows), rows first .. first + m of x (inside, checked above),
+            // writes y[(first + t) * ld + r] for t < m, r < rows <= ld (inside dst, checked above), and reads
+            // scales[e] only when has_scales (asserted long enough).
+            unsafe { kernel.launch(grid, [32 * super::WARPS_TILED as u32, 1, 1], &mut arguments) }?;
+            start += count;
+        }
         Ok(())
     }
 

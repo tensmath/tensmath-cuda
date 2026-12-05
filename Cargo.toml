@@ -1,6 +1,6 @@
 [package]
 name = "tensmath-cuda"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.99"
 description = "tensmath on NVIDIA GPUs: model weights kept in GPU memory in their file's format, matrix products in both of tensmath's modes for every format, and the operations on rows, each the bits of tensmath's CPU definition."
@@ -16,7 +16,7 @@ categories = ["mathematics", "science", "algorithms"]
 
 [dependencies]
 # The definitions these kernels give the bits of, and the formats' descriptions.
-tensmath = { version = "0.1.0" }
+tensmath = { version = "0.1.1" }
 # Opens the NVIDIA driver's library at run time (dlopen / LoadLibrary): building needs no CUDA toolkit, and a
 # program runs on a machine without a GPU (`driver`).
 libloading = "0.9"

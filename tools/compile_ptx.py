@@ -5,7 +5,17 @@ Usage (tools/build_cuda_kernels.sh runs it):
 
     python3 -I tools/compile_ptx.py <libnvrtc.so.12> <source.cu> <output.ptx> <option>...
 
-The options are NVRTC's (`--gpu-architecture=compute_75`, `--fmad=false`, ...). On failure the
+The options are NVRTC's (`--gpu-architecture=compute_75`, `--fmad=false`, ...), but for one of ours:
+
+    --only=<format>   the kernels of one format (`q4_k`), or `common` for those of no format. A source instantiates a
+                      format's kernels in lines of its own, a macro of an upper-case name called from the first
+                      column with the format first (`DEFINE_KERNELS(q4_k)`, `FAST_ENTRIES(q6_k)`); those of
+                      every other format are blanked (so line numbers stay), and
+                      `TENSMATH_FORMAT_<format>` and `TENSMATH_ONE_FORMAT` are defined, for the few kernels
+                      written out by hand, and the lookup tables only some formats read, to test with `#ifdef`. The library loads a format's kernels when weights of that format first arrive, so
+                      the driver compiles only those a program uses.
+
+On failure the
 compiler's log is printed and the exit status is 1. Nothing but the source file and the headers beside it
 (`*.cuh`, which it may include by name) is read, and those of the directories the environment variable PTX_HEADERS
 names: NVRTC includes no system header.
@@ -13,7 +23,19 @@ names: NVRTC includes no system header.
 import ctypes
 import glob
 import os
+import re
 import sys
+
+
+def one_format(source, only):
+    """`source` with the lines that instantiate another format's kernels blanked (see `--only` above)."""
+    start = re.compile(rb"^[A-Z][A-Z0-9_]*\(([a-z0-9_]+)[,)]")
+    lines = source.split(b"\n")
+    for i, line in enumerate(lines):
+        match = start.match(line)
+        if match and match.group(1) != only.encode():
+            lines[i] = b""
+    return b"\n".join(lines)
 
 
 def main(argv):
@@ -30,6 +52,11 @@ def main(argv):
 
     with open(source_path, "rb") as f:
         source = f.read()
+    only = [o.split("=", 1)[1] for o in options if o.startswith("--only=")]
+    options = [o for o in options if not o.startswith("--only=")]
+    if only:
+        source = one_format(source, only[-1])
+        options += [f"-DTENSMATH_FORMAT_{only[-1]}", "-DTENSMATH_ONE_FORMAT"]
     # The headers a source may include by name: those beside it, then those of each directory PTX_HEADERS names.
     directories = [os.path.dirname(os.path.abspath(source_path))]
     for extra in filter(None, os.environ.get("PTX_HEADERS", "").split(os.pathsep)):

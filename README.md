@@ -17,6 +17,9 @@ products with rows of activations are computed there, as are the operations on r
   each the bits of tensmath's function.
 - **No CUDA toolkit:** the kernels are in the repository compiled to PTX, which the NVIDIA driver compiles for the
   GPU it finds. Building needs only Rust; running needs the driver (525.60 or later).
+- **A short first run:** the driver compiles a format's kernels the first time weights of that format are used on a
+  machine, one to three seconds a format (logged at `info`), and keeps the result in its own cache: later runs load
+  them in milliseconds.
 - **The GPU itself included:** memory, copies, queues and kernel launches through the NVIDIA driver's library,
   opened at run time (the `driver` module), with a pool of reused buffers and a budget for weights. No other GPU
   crate is needed.

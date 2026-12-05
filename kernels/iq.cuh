@@ -6,6 +6,7 @@
 #pragma once
 
 // ---- generated from tensmath's src/generated/ggml_tables.rs; do not edit
+#if !defined(TENSMATH_ONE_FORMAT) || defined(TENSMATH_FORMAT_iq2_xxs)
 __device__ const u64 IQ2XXS_GRID[256] = {
     0x0808080808080808ull, 0x080808080808082bull, 0x0808080808081919ull, 0x0808080808082b08ull,
     0x0808080808082b2bull, 0x0808080808190819ull, 0x0808080808191908ull, 0x08080808082b0808ull,
@@ -72,6 +73,10 @@ __device__ const u64 IQ2XXS_GRID[256] = {
     0x2b2b08080808082bull, 0x2b2b080819190808ull, 0x2b2b08082b081919ull, 0x2b2b081908082b19ull,
     0x2b2b082b08080808ull, 0x2b2b190808192b08ull, 0x2b2b2b0819190808ull, 0x2b2b2b1908081908ull,
 };
+#else
+__device__ const u64 IQ2XXS_GRID[1] = {0};
+#endif
+#if !defined(TENSMATH_ONE_FORMAT) || defined(TENSMATH_FORMAT_iq2_xs)
 __device__ const u64 IQ2XS_GRID[512] = {
     0x0808080808080808ull, 0x080808080808082bull, 0x0808080808081919ull, 0x0808080808082b08ull,
     0x0808080808082b2bull, 0x0808080808190819ull, 0x0808080808191908ull, 0x080808080819192bull,
@@ -202,6 +207,10 @@ __device__ const u64 IQ2XS_GRID[512] = {
     0x2b2b2b082b2b2b08ull, 0x2b2b2b1908081908ull, 0x2b2b2b192b081908ull, 0x2b2b2b192b08192bull,
     0x2b2b2b2b082b2b08ull, 0x2b2b2b2b082b2b2bull, 0x2b2b2b2b2b190819ull, 0x2b2b2b2b2b2b2b2bull,
 };
+#else
+__device__ const u64 IQ2XS_GRID[1] = {0};
+#endif
+#if !defined(TENSMATH_ONE_FORMAT) || defined(TENSMATH_FORMAT_iq2_s)
 __device__ const u64 IQ2S_GRID[1024] = {
     0x0808080808080808ull, 0x080808080808082bull, 0x0808080808081919ull, 0x0808080808082b08ull,
     0x0808080808082b2bull, 0x0808080808190819ull, 0x0808080808191908ull, 0x080808080819192bull,
@@ -460,6 +469,10 @@ __device__ const u64 IQ2S_GRID[1024] = {
     0x2b2b2b192b08192bull, 0x2b2b2b2b08082b08ull, 0x2b2b2b2b08082b2bull, 0x2b2b2b2b082b0808ull,
     0x2b2b2b2b082b082bull, 0x2b2b2b2b082b2b08ull, 0x2b2b2b2b2b082b08ull, 0x2b2b2b2b2b2b2b2bull,
 };
+#else
+__device__ const u64 IQ2S_GRID[1] = {0};
+#endif
+#if !defined(TENSMATH_ONE_FORMAT) || defined(TENSMATH_FORMAT_iq3_xxs)
 __device__ const u32 IQ3XXS_GRID[256] = {
     0x04040404u, 0x04040414u, 0x04040424u, 0x04040c0cu, 0x04040c1cu, 0x04040c3eu, 0x04041404u, 0x04041414u,
     0x04041c0cu, 0x04042414u, 0x04043e1cu, 0x04043e2cu, 0x040c040cu, 0x040c041cu, 0x040c0c04u, 0x040c0c14u,
@@ -494,6 +507,10 @@ __device__ const u32 IQ3XXS_GRID[256] = {
     0x3e042c14u, 0x3e0c1434u, 0x3e0c2404u, 0x3e140c14u, 0x3e14242cu, 0x3e142c14u, 0x3e1c0404u, 0x3e1c0c2cu,
     0x3e1c1c1cu, 0x3e1c3404u, 0x3e24140cu, 0x3e24240cu, 0x3e2c0404u, 0x3e2c0414u, 0x3e2c1424u, 0x3e341c04u,
 };
+#else
+__device__ const u32 IQ3XXS_GRID[1] = {0};
+#endif
+#if !defined(TENSMATH_ONE_FORMAT) || defined(TENSMATH_FORMAT_iq3_s)
 __device__ const u32 IQ3S_GRID[512] = {
     0x01010101u, 0x01010103u, 0x01010105u, 0x0101010bu, 0x0101010fu, 0x01010301u, 0x01010303u, 0x01010305u,
     0x01010309u, 0x0101030du, 0x01010501u, 0x01010503u, 0x0101050bu, 0x01010707u, 0x01010901u, 0x01010905u,
@@ -560,6 +577,10 @@ __device__ const u32 IQ3S_GRID[512] = {
     0x0f050701u, 0x0f050b03u, 0x0f070105u, 0x0f070705u, 0x0f07070bu, 0x0f070b07u, 0x0f090103u, 0x0f09010bu,
     0x0f090307u, 0x0f090501u, 0x0f090b01u, 0x0f0b0505u, 0x0f0b0905u, 0x0f0d0105u, 0x0f0d0703u, 0x0f0f0101u,
 };
+#else
+__device__ const u32 IQ3S_GRID[1] = {0};
+#endif
+#if !defined(TENSMATH_ONE_FORMAT) || defined(TENSMATH_FORMAT_iq1_s) || defined(TENSMATH_FORMAT_iq1_m)
 __device__ const u64 IQ1S_GRID[2048] = {
     0xffffffffffffffffull, 0xffffffffffffff01ull, 0xffffffffffff0000ull, 0xffffffffffff01ffull,
     0xffffffffffff0101ull, 0xffffffffff00ff00ull, 0xffffffffff000000ull, 0xffffffffff01ffffull,
@@ -1074,6 +1095,10 @@ __device__ const u64 IQ1S_GRID[2048] = {
     0x0101010101ffff01ull, 0x0101010101ff01ffull, 0x0101010101ff0101ull, 0x0101010101000000ull,
     0x010101010101ffffull, 0x010101010101ff01ull, 0x01010101010101ffull, 0x0101010101010101ull,
 };
+#else
+__device__ const u64 IQ1S_GRID[1] = {0};
+#endif
+#if !defined(TENSMATH_ONE_FORMAT) || defined(TENSMATH_FORMAT_iq2_xxs) || defined(TENSMATH_FORMAT_iq2_xs) || defined(TENSMATH_FORMAT_iq3_xxs)
 __device__ const u8 KSIGNS_IQ2XS[128] = {
     0, 129, 130, 3, 132, 5, 6, 135, 136, 9, 10, 139, 12, 141, 142, 15,
     144, 17, 18, 147, 20, 149, 150, 23, 24, 153, 154, 27, 156, 29, 30, 159,
@@ -1084,6 +1109,9 @@ __device__ const u8 KSIGNS_IQ2XS[128] = {
     96, 225, 226, 99, 228, 101, 102, 231, 232, 105, 106, 235, 108, 237, 238, 111,
     240, 113, 114, 243, 116, 245, 246, 119, 120, 249, 250, 123, 252, 125, 126, 255,
 };
+#else
+__device__ const u8 KSIGNS_IQ2XS[1] = {0};
+#endif
 #define KVALUES_IQ4NL_WORD0 0xbfad9881u
 #define KVALUES_IQ4NL_WORD1 0xf6eaddcfu
 #define KVALUES_IQ4NL_WORD2 0x26190d01u

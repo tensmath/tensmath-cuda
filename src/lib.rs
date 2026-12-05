@@ -58,14 +58,19 @@
 //!
 //! ## The kernels are in the repository, compiled
 //!
-//! `kernels/linear.cu` is the source and `kernels/linear.ptx` what `tools/build_cuda_kernels.sh` makes of
-//! it: PTX, a text form that the NVIDIA driver compiles for the GPU it finds. The library embeds the
-//! PTX, so neither building nor running needs a CUDA toolkit. The first line of the PTX records the
-//! hash of its source, and a test here compares the two.
+//! `kernels/linear.cu` is the source and `kernels/linear/<format>.ptx` what `tools/build_cuda_kernels.sh` makes
+//! of it, a file for each format: PTX, a text form that the NVIDIA driver compiles for the GPU it finds. The
+//! library embeds the PTX, so neither building nor running needs a CUDA toolkit. The first line of each PTX file
+//! records the hash of its source, and a test here compares the two.
+//!
+//! The driver compiles a file the first time it loads it on a machine, and keeps the result in a cache of its own.
+//! So a format's kernels are loaded when weights of that format first arrive, not all when the GPU is opened: a
+//! program's first run waits one to three seconds for each format it uses (said at the `info` log level), and
+//! later runs a few milliseconds.
 //!
 //! ## Not covered
 //!
-//! - A driver older than the compiler that made `linear.ptx` refuses to load it. That compiler is
+//! - A driver older than the compiler that made the PTX refuses to load it. That compiler is
 //!   CUDA 12.0 on purpose (`tools/setup_cuda_compiler.sh` says why), so drivers from 525.60
 //!   (December 2022) on are fine; with an older one [`Gpu::open`] says what the driver reported.
 //!   GPUs older than the RTX 20 series are not supported.
@@ -104,8 +109,30 @@ pub use ops::GpuVec;
 #[doc(hidden)]
 pub use ops::{BLOCK, OpsKernels, grid, need, u32_of};
 
-/// The compiled kernels (see the module header).
-const LINEAR_PTX: &str = include_str!("../kernels/linear.ptx");
+/// The compiled kernels of the directory `kernels/<dir>/`, a file for each name, as a function from the name:
+/// `tools/build_cuda_kernels.sh` compiles `<dir>.cu` once for each format (linear.cu's header says why).
+macro_rules! ptx_by_name {
+    ($dir:literal: $($name:literal),* $(,)?) => {
+        |name: &str| -> Option<&'static str> {
+            match name {
+                $($name => Some(include_str!(concat!("../kernels/", $dir, "/", $name, ".ptx"))),)*
+                _ => None,
+            }
+        }
+    };
+}
+
+/// linear.cu's kernels of no format (the fast mode's packing kernels).
+const COMMON_PTX: &str = include_str!("../kernels/linear/common.ptx");
+
+/// The compiled kernels of the format linear.cu calls `name` (`kernels/linear/<name>.ptx`).
+fn linear_ptx(name: &str) -> Option<&'static str> {
+    (ptx_by_name!("linear":
+        "f32", "f16", "bf16", "q4_0", "q5_0", "q8_0", "q4_k", "q5_k", "q6_k", "mxfp4", "q4_1", "q5_1",
+        "iq4_nl", "q2_k", "q3_k", "iq4_xs", "iq3_xxs", "iq3_s", "iq2_xxs", "iq2_xs", "iq2_s", "iq1_s", "iq1_m",
+        "tq1_0", "tq2_0", "nvfp4", "f8"
+    ))(name)
+}
 
 /// The headers the kernel sources include by name (`kernels/*.cuh`), each with its text: the definitions of the math
 /// functions, half precision and the sums as tensmath defines them (`defined.cuh`), and ggml's lookup tables with
@@ -114,9 +141,15 @@ const LINEAR_PTX: &str = include_str!("../kernels/linear.ptx");
 pub const HEADERS: [(&str, &str); 2] =
     [("defined.cuh", include_str!("../kernels/defined.cuh")), ("iq.cuh", include_str!("../kernels/iq.cuh"))];
 
-/// The fast mode's tensor-core products (`kernels/mma.cu`), compiled for compute_80: loaded where the driver
-/// accepts them (RTX 30 series and later).
-const MMA_PTX: &str = include_str!("../kernels/mma.ptx");
+/// The fast mode's tensor-core products of the format `name` (`kernels/mma/<name>.ptx`, from `kernels/mma.cu`), for
+/// the formats that have them, compiled for compute_80: loaded where the driver accepts them (RTX 30 series and
+/// later).
+fn mma_ptx(name: &str) -> Option<&'static str> {
+    (ptx_by_name!("mma":
+        "q4_0", "q5_0", "q8_0", "q4_k", "q5_k", "q6_k", "q3_k", "iq4_xs", "iq4_nl", "q2_k", "iq2_xxs", "iq2_xs",
+        "iq2_s", "iq3_xxs", "iq3_s", "iq1_s", "iq1_m", "tq1_0", "tq2_0", "mxfp4"
+    ))(name)
+}
 
 /// The fast mode's products of BF16 weights for many tokens on the tensor cores (`kernels/bf16.cu`), compiled for
 /// compute_80: loaded where the driver accepts it (RTX 30 series and later).
@@ -268,6 +301,9 @@ const WARPS: usize = 16_384;
 const TILE_ROWS: usize = 32;
 const TILE_TOKENS: usize = 16;
 const WARPS_TILED: usize = 8;
+/// The rows of the tiles of a mixture's runs of a few tokens (`linear_tiled_moe2_<format>`, `4`, `8`): SMALL_TILE_ROWS
+/// in linear.cu.
+const SMALL_TILE_ROWS: usize = 16;
 
 /// One token uses `linear_one_<format>`, which is built for reading weights as fast as the card allows.
 /// From this many tokens on, products use the tiled kernel (`linear_tiled_<format>`), which reuses
@@ -385,6 +421,9 @@ struct FormatKernels {
     tiled: Function,
     /// The tiled products of a mixture's experts for many tokens, all in one launch (`linear_tiled_moe_<format>`).
     tiled_moe: Function,
+    /// The same on tiles of [`SMALL_TILE_ROWS`] rows by 2, 4 and 8 tokens (`linear_tiled_moe2_<format>`, `4` and
+    /// `8`), for runs of at most that many tokens.
+    tiled_moe_small: [Function; 3],
     /// The same products for one token.
     one: Function,
     /// The same with four running sums to a thread (`linear_quad_<format>`), for the formats that have it
@@ -441,6 +480,158 @@ struct FormatKernels {
     lanes_unit_is_block: bool,
 }
 
+/// The kernels of each format, loaded when the format is first asked for.
+///
+/// The driver compiles a file of PTX for its GPU the first time it sees it (and keeps the result in a cache of its
+/// own for later runs). All the formats in one file took it a minute, which a program met as a silent wait the first
+/// time it ran on a machine; a format's own files take one to three seconds, and a model holds a few formats.
+///
+/// DECISION: a file for each format, loaded at its first use, and not all the formats in one file loaded at
+/// [`Gpu::open`]. RTX 5060 Ti, no driver cache (`CUDA_CACHE_DISABLE=1`, `tests::time_the_module_loads`,
+/// 2026-12-05): the one file of 695 kernels took 49 s and the tensor-core file 12 s (0.2 s and 0.06 s from the
+/// cache). Split, a format's two files take 1.0 s (F32) to 2.5 s (Q4_K; Q6_K and Q8_0 1.7 and 1.8), and the files
+/// of no format 1.2 s together. A model in Q4_K and Q6_K then waits 5.5 s for these kernels the first time, and
+/// one in MXFP4, Q8_0 and F32 6 s, where every model waited 61 s. All 48 files one after another take 51 s.
+#[derive(Debug)]
+struct FormatTable {
+    device: Device,
+    loaded: Mutex<HashMap<DTypeId, Arc<FormatKernels>>>,
+    /// Set once the driver has refused a format's tensor-core kernels (a GPU older than the RTX 30 series refuses
+    /// them all), so that they are not offered to it again for each format.
+    mma_refused: std::sync::atomic::AtomicBool,
+}
+
+impl FormatTable {
+    /// The name linear.cu gives `dtype`, if it has kernels.
+    fn name(dtype: DTypeId) -> Option<&'static str> {
+        FORMATS.iter().find(|(d, _)| *d == dtype).map(|&(_, name)| name)
+    }
+
+    /// The kernels of `dtype`, loaded now if this is its first use; `None` for a format without kernels.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Driver`] if the driver refuses the format's kernels.
+    fn get(&self, dtype: DTypeId) -> Result<Option<Arc<FormatKernels>>> {
+        let Some(name) = Self::name(dtype) else { return Ok(None) };
+        // One format is loaded at a time; a panic while the lock was held leaves the map as it was.
+        let mut loaded = self.loaded.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(kernels) = loaded.get(&dtype) {
+            return Ok(Some(Arc::clone(kernels)));
+        }
+        let start = std::time::Instant::now();
+        let kernels = Arc::new(self.load(dtype, name)?);
+        let seconds = start.elapsed().as_secs_f64();
+        // A load from the driver's cache takes a few milliseconds: longer, and the driver compiled.
+        if seconds > 0.5 {
+            log::info!(
+                "cuda:{}: the driver compiled the {name} kernels for this GPU in {seconds:.1} s (it keeps them for later runs)",
+                self.device.ordinal()
+            );
+        }
+        loaded.insert(dtype, Arc::clone(&kernels));
+        Ok(Some(kernels))
+    }
+
+    /// Loads the files of `dtype`'s kernels (`name` in linear.cu) and finds each kernel in them.
+    fn load(&self, dtype: DTypeId, name: &str) -> Result<FormatKernels> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let ptx = linear_ptx(name).expect("every format of FORMATS has a file of kernels");
+        let module = self.device.load_module(ptx)?;
+        // A GPU older than the RTX 30 series refuses these; its fast mode then computes products of many tokens
+        // exactly.
+        let mma_module = match mma_ptx(name).filter(|_| !self.mma_refused.load(Relaxed)) {
+            Some(ptx) => {
+                let module = self.device.load_module(ptx).ok();
+                self.mma_refused.store(module.is_none(), Relaxed);
+                module
+            }
+            None => None,
+        };
+        let linear = module.function(&format!("linear_{name}"))?;
+        let tiled = module.function(&format!("linear_tiled_{name}"))?;
+        let tiled_moe = module.function(&format!("linear_tiled_moe_{name}"))?;
+        let tiled_moe_small = [
+            module.function(&format!("linear_tiled_moe2_{name}"))?,
+            module.function(&format!("linear_tiled_moe4_{name}"))?,
+            module.function(&format!("linear_tiled_moe8_{name}"))?,
+        ];
+        let one = module.function(&format!("linear_one_{name}"))?;
+        let quad = module.function(&format!("linear_quad_{name}")).ok();
+        let octo = module.function(&format!("linear_octo_{name}")).ok();
+        let quad_moe = module.function(&format!("linear_quad_moe_{name}")).ok();
+        let octo_moe = module.function(&format!("linear_octo_moe_{name}")).ok();
+        let one_moe = module.function(&format!("linear_one_moe_{name}"))?;
+        let one3 = module.function(&format!("linear_one3_{name}"))?;
+        let staged = module.function(&format!("linear_one_staged_{name}")).ok();
+        let quad3 = module.function(&format!("linear_quad3_{name}")).ok();
+        let octo3 = module.function(&format!("linear_octo3_{name}")).ok();
+        let fast3 = module.function(&format!("linear_fast3_{name}")).ok();
+        let decode = module.function(&format!("decode_{name}"))?;
+        let decode_lanes = module.function(&format!("decode_lanes_{name}"))?;
+        let decode_lanes_rows = module.function(&format!("decode_lanes_rows_{name}"))?;
+        let (fast, fast_many, fast_moe) = match fast::packing_for(dtype) {
+            Some(_) => (
+                Some(module.function(&format!("linear_fast_{name}"))?),
+                Some(module.function(&format!("linear_fast_many_{name}"))?),
+                Some(module.function(&format!("linear_fast_moe_{name}"))?),
+            ),
+            None => (None, None, None),
+        };
+        let few_of = |prefix: &str| -> Result<[Function; 3]> {
+            Ok([
+                module.function(&format!("{prefix}2_{name}"))?,
+                module.function(&format!("{prefix}4_{name}"))?,
+                module.function(&format!("{prefix}8_{name}"))?,
+            ])
+        };
+        let few = few_of("linear_few")?;
+        let few_staged = few_of("linear_few_staged")?;
+        let few_quad = few_of("linear_few_quad").ok();
+        let fast_few = if fast.is_some() { Some(few_of("linear_fast_few")?) } else { None };
+        let (mma, mma_wide, mma_moe) = match (&mma_module, fast::packing_for(dtype)) {
+            (Some(m), Some(_)) => (
+                Some(m.function(&format!("linear_mma_{name}"))?),
+                Some(m.function(&format!("linear_mma_wide_{name}"))?),
+                Some(m.function(&format!("linear_mma_moe_{name}"))?),
+            ),
+            _ => (None, None, None),
+        };
+        Ok(FormatKernels {
+            linear,
+            tiled,
+            tiled_moe,
+            tiled_moe_small,
+            one,
+            quad,
+            octo,
+            staged,
+            one_moe,
+            one3,
+            quad3,
+            octo3,
+            fast3,
+            quad_moe,
+            octo_moe,
+            fast,
+            fast_many,
+            fast_few,
+            few,
+            few_staged,
+            few_quad,
+            fast_moe,
+            mma,
+            mma_wide,
+            mma_moe,
+            decode,
+            decode_lanes,
+            decode_lanes_rows,
+            // The formats of blocks of 256 values (linear.cu's LANES_UNIT_<format>).
+            lanes_unit_is_block: dtype.info().block.is_some_and(|b| b.elements == 256),
+        })
+    }
+}
+
 /// One NVIDIA GPU, ready to compute: the device, the loaded kernels, scratch buffers, and the budget that
 /// weights are counted against.
 #[derive(Debug)]
@@ -448,7 +639,7 @@ pub struct Gpu {
     device: Device,
     /// The GPU's multiprocessors (1 where the driver does not say), by which small launches are spread.
     multiprocessors: usize,
-    kernels: HashMap<DTypeId, FormatKernels>,
+    kernels: FormatTable,
     /// Reused buffers for the activations going in and the products coming out.
     scratch: BufferPool,
     /// Working memory for streamed weights ([`GpuWeights::stage`]).
@@ -495,9 +686,9 @@ impl std::fmt::Debug for Extensions {
 }
 
 impl Gpu {
-    /// The GPU `cuda:<ordinal>`, with the kernels loaded. The first call for a device does the
-    /// work (the driver compiles the kernels, which takes about a second); later calls return the
-    /// same `Gpu`.
+    /// The GPU `cuda:<ordinal>`, ready to compute. The first call for a device does the work (the driver loads the
+    /// kernels of no format, about a second the first time on a machine); later calls return the same `Gpu`. A
+    /// format's kernels are loaded when weights of that format first arrive (`FormatTable`).
     ///
     /// # Errors
     ///
@@ -511,11 +702,11 @@ impl Gpu {
             return Ok(Arc::clone(gpu));
         }
         let device = Device::open(ordinal)?;
-        let module = device.load_module(LINEAR_PTX)?;
-        // A GPU older than the RTX 30 series refuses this module; its fast mode then computes products
-        // of many tokens exactly.
-        let mma_module = device.load_module(MMA_PTX).ok();
-        // And this one: an older GPU's fast mode multiplies BF16 weights with the exact kernels.
+        // The kernels of no format (the fast mode's packing); each format's are loaded at its first use
+        // (`FormatTable`).
+        let module = device.load_module(COMMON_PTX)?;
+        // A GPU older than the RTX 30 series refuses this module: its fast mode multiplies BF16 weights with the
+        // exact kernels.
         let (bf16_mma, bf16_pack) = match device.load_module(BF16_PTX).ok() {
             Some(m) => (Some(m.function("linear_bf16_mma")?), Some(m.function("pack_bf16")?)),
             None => (None, None),
@@ -535,87 +726,6 @@ impl Gpu {
             }
             None => None,
         };
-        let mut kernels = HashMap::new();
-        for (dtype, name) in FORMATS {
-            let linear = module.function(&format!("linear_{name}"))?;
-            let tiled = module.function(&format!("linear_tiled_{name}"))?;
-            let tiled_moe = module.function(&format!("linear_tiled_moe_{name}"))?;
-            let one = module.function(&format!("linear_one_{name}"))?;
-            let quad = module.function(&format!("linear_quad_{name}")).ok();
-            let octo = module.function(&format!("linear_octo_{name}")).ok();
-            let quad_moe = module.function(&format!("linear_quad_moe_{name}")).ok();
-            let octo_moe = module.function(&format!("linear_octo_moe_{name}")).ok();
-            let one_moe = module.function(&format!("linear_one_moe_{name}"))?;
-            let one3 = module.function(&format!("linear_one3_{name}"))?;
-            let staged = module.function(&format!("linear_one_staged_{name}")).ok();
-            let quad3 = module.function(&format!("linear_quad3_{name}")).ok();
-            let octo3 = module.function(&format!("linear_octo3_{name}")).ok();
-            let fast3 = module.function(&format!("linear_fast3_{name}")).ok();
-            let decode = module.function(&format!("decode_{name}"))?;
-            let decode_lanes = module.function(&format!("decode_lanes_{name}"))?;
-            let decode_lanes_rows = module.function(&format!("decode_lanes_rows_{name}"))?;
-            let (fast, fast_many, fast_moe) = match fast::packing_for(dtype) {
-                Some(_) => (
-                    Some(module.function(&format!("linear_fast_{name}"))?),
-                    Some(module.function(&format!("linear_fast_many_{name}"))?),
-                    Some(module.function(&format!("linear_fast_moe_{name}"))?),
-                ),
-                None => (None, None, None),
-            };
-            let few_of = |prefix: &str| -> Result<[Function; 3]> {
-                Ok([
-                    module.function(&format!("{prefix}2_{name}"))?,
-                    module.function(&format!("{prefix}4_{name}"))?,
-                    module.function(&format!("{prefix}8_{name}"))?,
-                ])
-            };
-            let few = few_of("linear_few")?;
-            let few_staged = few_of("linear_few_staged")?;
-            let few_quad = few_of("linear_few_quad").ok();
-            let fast_few = if fast.is_some() { Some(few_of("linear_fast_few")?) } else { None };
-            let (mma, mma_wide, mma_moe) = match (&mma_module, fast::packing_for(dtype)) {
-                (Some(m), Some(_)) => (
-                    Some(m.function(&format!("linear_mma_{name}"))?),
-                    Some(m.function(&format!("linear_mma_wide_{name}"))?),
-                    Some(m.function(&format!("linear_mma_moe_{name}"))?),
-                ),
-                _ => (None, None, None),
-            };
-            kernels.insert(
-                dtype,
-                FormatKernels {
-                    linear,
-                    tiled,
-                    tiled_moe,
-                    one,
-                    quad,
-                    octo,
-                    staged,
-                    one_moe,
-                    one3,
-                    quad3,
-                    octo3,
-                    fast3,
-                    quad_moe,
-                    octo_moe,
-                    fast,
-                    fast_many,
-                    fast_few,
-                    few,
-                    few_staged,
-                    few_quad,
-                    fast_moe,
-                    mma,
-                    mma_wide,
-                    mma_moe,
-                    decode,
-                    decode_lanes,
-                    decode_lanes_rows,
-                    // The formats of blocks of 256 values (linear.cu's LANES_UNIT_<format>).
-                    lanes_unit_is_block: dtype.info().block.is_some_and(|b| b.elements == 256),
-                },
-            );
-        }
         let free = device.info().free_bytes.unwrap_or(0);
         let budget = std::sync::RwLock::new(Budget::new(ordinal, free.saturating_sub(RESERVED_BYTES)));
         log::debug!(
@@ -636,6 +746,8 @@ impl Gpu {
         let packers = fast::Packers::load(&module)?;
         let multiprocessors = device.info().multiprocessors.unwrap_or(1).max(1) as usize;
         let capability = device.info().compute_capability;
+        let kernels =
+            FormatTable { device: device.clone(), loaded: Default::default(), mma_refused: Default::default() };
         let gpu = Arc::new(Gpu {
             device,
             multiprocessors,
@@ -872,7 +984,7 @@ impl Gpu {
 
     /// Whether weights of `dtype` have a kernel here.
     pub fn supports(&self, dtype: DTypeId) -> bool {
-        self.kernels.contains_key(&dtype)
+        FormatTable::name(dtype).is_some()
     }
 }
 
@@ -901,7 +1013,7 @@ pub fn f32_bytes_mut(values: &mut [f32]) -> &mut [u8] {
 pub struct GpuWeights {
     gpu: Arc<Gpu>,
     buffer: WeightsMemory,
-    kernels: FormatKernels,
+    kernels: Arc<FormatKernels>,
     /// The format of the weights.
     dtype: DTypeId,
     /// Bytes of the weights: the buffer holds WEIGHTS_SPARE more.
@@ -1071,7 +1183,7 @@ impl GpuWeights {
     ///
     /// [`Error::Driver`] if the driver fails otherwise.
     pub fn upload(gpu: &Arc<Gpu>, dtype: DTypeId, bytes: &[u8], row_bytes: usize, cols: usize) -> Result<Option<Self>> {
-        let Some(kernels) = gpu.kernels.get(&dtype).cloned() else { return Ok(None) };
+        let Some(kernels) = gpu.kernels.get(dtype)? else { return Ok(None) };
         // The kernels find weight i of a row by the format's block size alone, so a row must be
         // exactly its values: the same test the CPU's fast path makes.
         let whole_rows = row_bytes > 0 && bytes.len().is_multiple_of(row_bytes);
@@ -1113,7 +1225,7 @@ impl GpuWeights {
     ///
     /// [`Error::OutOfMemory`] if the GPU has no room for the copy; [`Error::Driver`] if the driver fails.
     pub fn stage(gpu: &Arc<Gpu>, dtype: DTypeId, bytes: &[u8], row_bytes: usize, cols: usize) -> Result<Option<Self>> {
-        let Some(kernels) = gpu.kernels.get(&dtype).cloned() else { return Ok(None) };
+        let Some(kernels) = gpu.kernels.get(dtype)? else { return Ok(None) };
         let whole_rows = row_bytes > 0 && bytes.len().is_multiple_of(row_bytes);
         if !whole_rows || tensmath::quant::value_count(dtype, row_bytes) != Some(cols) {
             return Ok(None);
@@ -1150,7 +1262,7 @@ impl GpuWeights {
         cols: usize,
         stream: &Stream,
     ) -> Result<Option<Self>> {
-        let Some(kernels) = gpu.kernels.get(&dtype).cloned() else { return Ok(None) };
+        let Some(kernels) = gpu.kernels.get(dtype)? else { return Ok(None) };
         let whole_rows = row_bytes > 0 && bytes.len().is_multiple_of(row_bytes);
         if !whole_rows || tensmath::quant::value_count(dtype, row_bytes) != Some(cols) {
             return Ok(None);
@@ -1670,7 +1782,7 @@ pub fn lanes_cols(cols: usize) -> usize {
 /// `n` rows of `cols` activations (float32) from byte `at` of `x`, in lane order: as [`in_lane_order`] for rows of
 /// whole groups of 128, and otherwise padded with +0 to [`lanes_cols`].
 fn activations_in_lanes(gpu: &Gpu, x: &GpuBuffer, at: usize, n: usize, cols: usize) -> Result<PooledBuffer> {
-    let kernels = &gpu.kernels[&DTypeId::Float32];
+    let kernels = &gpu.kernels.get(DTypeId::Float32)?.expect("float32 has kernels");
     if cols.is_multiple_of(128) {
         return in_lane_order(gpu, kernels, x, at, n * cols);
     }
@@ -1900,7 +2012,7 @@ pub mod testing {
     /// one budget, and one of them checks its arithmetic.
     ///
     /// Only a missing GPU skips. A GPU that is there and cannot take the kernels fails the tests: a
-    /// driver that refused `linear.ptx` once passed for "no GPU" here.
+    /// driver that refused the kernels once passed for "no GPU" here.
     ///
     /// # Panics
     ///
@@ -2049,8 +2161,14 @@ pub(crate) mod tests {
         let mut arguments = [KernelArg::In(&w), KernelArg::Out(&mut out), KernelArg::U32(count as u32)];
         // SAFETY: the arguments are decode_<format>'s (const u8* w, float* out, u32 count); it reads
         // the first `count` values of `w`, which `bytes` holds, and writes `count` floats to `out`.
-        unsafe { gpu.kernels[&dtype].decode.launch([count.div_ceil(256) as u32, 1, 1], [256, 1, 1], &mut arguments) }
-            .unwrap();
+        unsafe {
+            gpu.kernels.get(dtype).unwrap().unwrap().decode.launch(
+                [count.div_ceil(256) as u32, 1, 1],
+                [256, 1, 1],
+                &mut arguments,
+            )
+        }
+        .unwrap();
         let mut values = vec![0.0f32; count];
         device.download(&out, 0, f32_bytes_mut(&mut values)).unwrap();
         values
@@ -2059,16 +2177,27 @@ pub(crate) mod tests {
     /// Runs on every machine: the PTX in the repository was made from the source in the repository.
     #[test]
     fn the_compiled_kernels_are_those_of_the_source() {
-        let pairs: [(&[u8], &str, &str); 5] = [
-            (include_bytes!("../kernels/linear.cu"), LINEAR_PTX, "linear"),
-            (include_bytes!("../kernels/mma.cu"), MMA_PTX, "mma"),
-            (include_bytes!("../kernels/exact.cu"), EXACT_PTX, "exact"),
-            (include_bytes!("../kernels/bf16.cu"), BF16_PTX, "bf16"),
-            (include_bytes!("../kernels/ops.cu"), ops::OPS_PTX, "ops"),
+        let (linear, mma): (&[u8], &[u8]) =
+            (include_bytes!("../kernels/linear.cu"), include_bytes!("../kernels/mma.cu"));
+        let mut pairs: Vec<(&[u8], &str, String)> = vec![
+            (linear, COMMON_PTX, "linear/common".into()),
+            (include_bytes!("../kernels/exact.cu"), EXACT_PTX, "exact".into()),
+            (include_bytes!("../kernels/bf16.cu"), BF16_PTX, "bf16".into()),
+            (include_bytes!("../kernels/ops.cu"), ops::OPS_PTX, "ops".into()),
         ];
+        for (_, name) in FORMATS {
+            pairs.push((
+                linear,
+                linear_ptx(name).unwrap_or_else(|| panic!("no linear/{name}.ptx")),
+                format!("linear/{name}"),
+            ));
+            if let Some(ptx) = mma_ptx(name) {
+                pairs.push((mma, ptx, format!("mma/{name}")));
+            }
+        }
         // The hash covers the source and then the headers in name order (tools/build_cuda_kernels.sh).
         let headers: [&[u8]; 2] = [include_bytes!("../kernels/defined.cuh"), include_bytes!("../kernels/iq.cuh")];
-        for (source, ptx, name) in pairs {
+        for (source, ptx, name) in &pairs {
             let mut hasher = Sha256::new();
             hasher.update(source);
             for header in headers {
@@ -2078,14 +2207,54 @@ pub(crate) mod tests {
             assert_eq!(
                 ptx.lines().next().unwrap(),
                 format!("// source sha256: {hash}"),
-                "cuda/{name}.cu or a header changed since cuda/{name}.ptx was made; run tools/build_cuda_kernels.sh"
+                "kernels/{name}.ptx is not of the source or the headers as they are; run tools/build_cuda_kernels.sh"
             );
         }
+        // Each format's file holds that format's kernels and no other's, and the files in the repository are those
+        // the library names (a format added to a source needs its line in `linear_ptx` or `mma_ptx`).
+        let entries = |ptx: &str| -> Vec<String> {
+            ptx.lines()
+                .filter_map(|l| l.strip_prefix(".visible .entry "))
+                .map(|l| l.split('(').next().unwrap().to_string())
+                .collect()
+        };
         for (_, name) in FORMATS {
-            for kernel in ["linear", "linear_tiled", "linear_one", "decode"] {
-                assert!(LINEAR_PTX.contains(&format!(".visible .entry {kernel}_{name}(")), "{kernel}_{name}");
+            let ptx = linear_ptx(name).unwrap();
+            for kernel in [
+                "linear",
+                "linear_tiled",
+                "linear_tiled_moe",
+                "linear_tiled_moe2",
+                "linear_tiled_moe4",
+                "linear_tiled_moe8",
+                "linear_one",
+                "decode",
+            ] {
+                assert!(ptx.contains(&format!(".visible .entry {kernel}_{name}(")), "{kernel}_{name}");
+            }
+            for ptx in [Some(ptx), mma_ptx(name)].into_iter().flatten() {
+                for entry in entries(ptx) {
+                    assert!(entry.ends_with(&format!("_{name}")), "{entry} in the kernels of {name}");
+                }
             }
         }
+        assert_eq!(entries(COMMON_PTX), ["pack_q8_0", "pack_q8_k", "packed_values"]);
+        let files = |dir: &str| -> Vec<String> {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("kernels").join(dir);
+            let mut names: Vec<String> = std::fs::read_dir(path)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().trim_end_matches(".ptx").to_string())
+                .collect();
+            names.sort();
+            names
+        };
+        let mut named: Vec<String> = FORMATS.iter().map(|(_, n)| n.to_string()).chain(["common".to_string()]).collect();
+        named.sort();
+        assert_eq!(files("linear"), named, "kernels/linear/ and the formats of FORMATS (with common)");
+        let mut named: Vec<String> =
+            FORMATS.iter().filter(|(_, n)| mma_ptx(n).is_some()).map(|(_, n)| n.to_string()).collect();
+        named.sort();
+        assert_eq!(files("mma"), named, "kernels/mma/ and the formats `mma_ptx` names");
     }
 
     #[test]
@@ -2178,6 +2347,77 @@ pub(crate) mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// A mixture's experts against the definition ([`Gpu::products_moe_exact`]): runs of every size, so that each
+    /// tile of linear_tiled_moe2/4/8_<format> and the tile of 16 run (and from 16 tokens the exact float32 kernel,
+    /// where the GPU has it), the rows of a run cut by the tiles, and the experts' rows taken from inside them. Then
+    /// runs of one size only, which the kernel reads from the caller's table, from an offset.
+    #[test]
+    fn expert_runs_of_every_size_give_the_bits_of_the_cpu_definition() {
+        let Some((gpu, _guard)) = gpu() else { return };
+        const COLS: usize = 1024;
+        let (n_expert, expert_rows, row_offset, rows) = (4, 21, 2, 19);
+        for (i, (dtype, name)) in FORMATS.into_iter().enumerate() {
+            let (unit_bytes, unit_values) = unit(dtype);
+            let row_bytes = COLS / unit_values * unit_bytes;
+            let mut bytes = noise(1300 + i as u64, n_expert * expert_rows * row_bytes);
+            tame_scales(dtype, &mut bytes);
+            let weights = GpuWeights::upload(&gpu, dtype, &bytes, row_bytes, COLS).unwrap().expect("a kernel");
+            for sizes in [&[1, 2, 3, 4, 5, 8, 9, 20, 1, 7][..], &[2, 1, 2]] {
+                let mut runs = Vec::new();
+                let mut first = 0;
+                for (j, &m) in sizes.iter().enumerate() {
+                    runs.push(((j * 3) % n_expert, first, m));
+                    first += m;
+                }
+                let n = first;
+                let x: Vec<f32> =
+                    noise(31 + n as u64, n * COLS).iter().map(|&b| (f32::from(b) - 127.0) / 64.0).collect();
+                let mut x_gpu = gpu.scratch.take(4 * x.len()).unwrap();
+                gpu.device.upload(f32_bytes(&x), x_gpu.buffer_mut(), 0).unwrap();
+                let at = 5;
+                let words: Vec<u8> = std::iter::repeat_n(0u32, at)
+                    .chain(runs.iter().flat_map(|&(e, f, m)| [e as u32, f as u32, m as u32]))
+                    .flat_map(u32::to_le_bytes)
+                    .collect();
+                let mut table = gpu.scratch.take(words.len()).unwrap();
+                gpu.device.upload(&words, table.buffer_mut(), 0).unwrap();
+                let ld = rows + 3;
+                let mut y = gpu.scratch.take(4 * n * ld).unwrap();
+                gpu.products_moe_exact(
+                    &weights,
+                    n_expert,
+                    expert_rows,
+                    row_offset,
+                    rows,
+                    &runs,
+                    table.buffer(),
+                    at,
+                    x_gpu.buffer(),
+                    y.buffer_mut(),
+                    ld,
+                    None,
+                    false,
+                )
+                .unwrap();
+                let mut out = vec![0u8; 4 * n * ld];
+                gpu.device.download(y.buffer(), 0, &mut out).unwrap();
+                let out: Vec<f32> = out.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+                let (mut got, mut want) = (Vec::new(), Vec::new());
+                for &(e, first, m) in &runs {
+                    for r in 0..rows {
+                        let w_row = e * expert_rows + row_offset + r;
+                        let row = reference(dtype, &bytes[w_row * row_bytes..(w_row + 1) * row_bytes]);
+                        for t in first..first + m {
+                            got.push(out[t * ld + r]);
+                            want.push(dot_reference(&row, &x[t * COLS..(t + 1) * COLS]));
+                        }
+                    }
+                }
+                assert_same_bits(&format!("{name}, runs of {sizes:?} tokens"), &got, &want);
             }
         }
     }
@@ -2733,6 +2973,40 @@ pub(crate) mod tests {
             );
             assert!(worst <= 2e-5 * largest, "{dtype:?}: {worst} against outputs up to {largest}");
         }
+    }
+
+    /// Not a check: how long the driver takes to load each file of kernels, in seconds. Run with
+    /// `CUDA_CACHE_DISABLE=1` for the first load on a machine, when the driver compiles the PTX for its GPU; without
+    /// it, for a load from the driver's cache of earlier compilations.
+    #[test]
+    #[ignore = "a measurement, run by hand"]
+    fn time_the_module_loads() {
+        let Ok(device) = crate::Device::open(0) else { return };
+        let mut files: Vec<(String, &str)> = vec![
+            ("linear/common".into(), COMMON_PTX),
+            ("exact".into(), EXACT_PTX),
+            ("bf16".into(), BF16_PTX),
+            ("ops".into(), ops::OPS_PTX),
+        ];
+        for (_, name) in FORMATS {
+            files.push((format!("linear/{name}"), linear_ptx(name).unwrap()));
+            if let Some(ptx) = mma_ptx(name) {
+                files.push((format!("mma/{name}"), ptx));
+            }
+        }
+        let (mut seconds, mut bytes, mut kernels) = (0.0, 0, 0);
+        for (name, ptx) in files {
+            let start = std::time::Instant::now();
+            let loaded = device.load_module(ptx).is_ok();
+            let (took, count) = (start.elapsed().as_secs_f64(), ptx.matches(".visible .entry ").count());
+            println!(
+                "{name:15} {took:6.2} s  {:5.2} MB  {count:4} kernels{}",
+                ptx.len() as f64 / 1e6,
+                if loaded { "" } else { "  (refused)" }
+            );
+            (seconds, bytes, kernels) = (seconds + took, bytes + ptx.len(), kernels + count);
+        }
+        println!("{:15} {seconds:6.2} s  {:5.2} MB  {kernels:4} kernels", "all", bytes as f64 / 1e6);
     }
 
     /// Not a check: the exact products of many tokens, the tiled kernel against `linear_exact_f32` (after

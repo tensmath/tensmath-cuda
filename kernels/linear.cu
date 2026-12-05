@@ -4,10 +4,20 @@
 //                                                                  +-> linear_<format> -> one dot
 //   activation rows (f32, one per token) --------------------------+    product per (row, token)
 //
-// This file is CUDA C. `tools/build_cuda_kernels.sh` compiles it to `linear.ptx`, which is kept in
-// the repository and is what the library loads; nobody needs a CUDA compiler to build or run it.
-// A test compares the hash recorded in `linear.ptx` with this file, so the two cannot drift apart
-// unnoticed.
+// This file is CUDA C. `tools/build_cuda_kernels.sh` compiles it to PTX, which is kept in the
+// repository and is what the library loads; nobody needs a CUDA compiler to build or run it. A test
+// compares the hash recorded in each PTX file with this file, so the two cannot drift apart unnoticed.
+//
+// It is compiled once for each format, into `linear/<format>.ptx`, and once for the kernels of no
+// format, into `linear/common.ptx`. The library loads a format's file when weights of that format
+// first arrive: the driver compiles PTX for its GPU the first time it sees it, and all the formats
+// in one file took it a minute. So:
+//
+// * a format's kernels are instantiated in lines of their own: a macro of an upper-case name called
+//   from the first column with the format first (`DEFINE_KERNELS(q4_k)`, `FAST_ENTRIES(q6_k)`), which
+//   the build blanks for every other format (tools/compile_ptx.py, `--only`);
+// * a kernel written out by hand is inside `#ifdef TENSMATH_FORMAT_<format>` (or `_common`);
+// * nothing one format's kernels call may come from another format's line.
 //
 // THE RESULT IS DEFINED ELSEWHERE, AND THIS FILE MUST REPRODUCE IT BIT FOR BIT
 //
@@ -1639,6 +1649,19 @@ static __device__ __forceinline__ void half_iq4_nl(const u16* b, u32 half, float
 //     expert_rows) with rows first .. first + m of x, and writes them token by token, y[(first + t) * ld + r],
 //     as v * scales[e] + 0 when `affine` (finish's step, with a scale of 1 without `has_scales`). Grid
 //     (ceil(rows / TILE_ROWS), ceil(largest m / TILE_TOKENS), runs); a block past its run's tokens does nothing.
+//
+// linear_tiled_moe8_<format>, linear_tiled_moe4_<format>, linear_tiled_moe2_<format> (the same arguments)
+//     The same for runs of at most 8, 4 or 2 tokens, on tiles of SMALL_TILE_ROWS rows by that many tokens: grid
+//     (ceil(rows / SMALL_TILE_ROWS), 1, runs), blocks of 32 * WARPS_TILED threads, each warp two rows by all the
+//     tile's tokens. The sums are the same (one warp's for each pair of a row and a token, in the same order).
+//     A run of a few tokens on the tile of 16 multiplied up to 16 tokens' worth (the rest discarded), and half
+//     its warps had no token of the run at all; the smaller tiles also use less shared memory, so that more
+//     blocks are resident to cover the decoding's reads.
+//     DECISION: tiles of 16 rows by 2, 4 and 8 tokens. Inkling-2 Q3_K_S exact, one call of k tokens, RTX 5060 Ti
+//     (2026-12-04, median of 5, two passes): k = 24 / 64 / 128 / 512 took 209 / 339 / 505 / 1,570 ms on the tile of
+//     16 alone; 161 / 279 / 443 / 1,515 with tiles of 4 and 8 (32 rows: 174 / - / 458 / 1,628; 8 rows: 173 / - /
+//     460 / 1,531); 150 / 266 / 432 / - with the tile of 2 as well. A tile of 1 token gained about 1% more, a tile
+//     of 16 rows by 16 tokens for runs of 9 to 16 under 1%, and for longer runs it lost 2 to 8%.
 #define CHUNK 256
 #define WARP_ROWS 8
 #define WARP_TOKENS 8
@@ -1647,25 +1670,27 @@ static __device__ __forceinline__ void half_iq4_nl(const u16* b, u32 half, float
 #define WARPS_TILED (WARP_GRID_ROWS * WARP_GRID_TOKENS)
 #define TILE_ROWS (WARP_ROWS * WARP_GRID_ROWS)
 #define TILE_TOKENS (WARP_TOKENS * WARP_GRID_TOKENS)
+#define SMALL_TILE_ROWS 16
 // A chunk must hold whole blocks of every format (256 values for the K formats).
 static_assert(CHUNK % 256 == 0, "CHUNK must be a whole number of 256-value blocks");
 
 #define DEFINE_TILED(FORMAT)                                                                        \
-    /* The block's tile (row0, token0 from blockIdx.x, y); each result goes to out(row, token, value). */ \
-    template <typename Out>                                                                         \
+    /* The block's tile (row0, token0 from blockIdx.x, y): GR x GT warps, each of WR rows by WT tokens. Each */ \
+    /* result goes to out(row, token, value).                                                                */ \
+    template <u32 WR, u32 WT, u32 GR, u32 GT, typename Out>                                         \
     static __device__ __forceinline__ void tiled_##FORMAT(const u8* w, u64 first_row, u64 row_bytes, \
                                                           const float* x, u32 cols, u32 n, u32 rows, \
                                                           Out out) {                                \
-        __shared__ float ws[TILE_ROWS][CHUNK];                                                      \
-        __shared__ float xs[TILE_TOKENS][CHUNK];                                                    \
+        __shared__ float ws[WR * GR][CHUNK];                                                        \
+        __shared__ float xs[WT * GT][CHUNK];                                                        \
         u32 lane = threadIdx.x % 32, warp = threadIdx.x / 32;                                       \
-        u32 row0 = blockIdx.x * TILE_ROWS, token0 = blockIdx.y * TILE_TOKENS;                       \
+        u32 row0 = blockIdx.x * (WR * GR), token0 = blockIdx.y * (WT * GT);                         \
         /* This warp's pairs: rows wr0.. and tokens wt0.. of the tile. */                           \
-        u32 wr0 = (warp / WARP_GRID_TOKENS) * WARP_ROWS, wt0 = (warp % WARP_GRID_TOKENS) * WARP_TOKENS; \
+        u32 wr0 = (warp / GT) * WR, wt0 = (warp % GT) * WT;                                         \
         u32 whole = cols - cols % 32;                                                               \
-        float sum[WARP_ROWS][WARP_TOKENS];                                                          \
-        for (u32 r = 0; r < WARP_ROWS; r++) {                                                       \
-            for (u32 t = 0; t < WARP_TOKENS; t++) {                                                 \
+        float sum[WR][WT];                                                                          \
+        for (u32 r = 0; r < WR; r++) {                                                              \
+            for (u32 t = 0; t < WT; t++) {                                                          \
                 sum[r][t] = 0.0f;                                                                   \
             }                                                                                       \
         }                                                                                           \
@@ -1673,7 +1698,7 @@ static_assert(CHUNK % 256 == 0, "CHUNK must be a whole number of 256-value block
             u32 len = min((u32)CHUNK, whole - c0);                                                  \
             /* The tile's weights for these columns: each warp decodes whole rows, a block of the */ \
             /* format at a time, as linear_<format> does. Rows past the matrix are left unread.   */ \
-            for (u32 rr = warp; rr < TILE_ROWS; rr += WARPS_TILED) {                                \
+            for (u32 rr = warp; rr < WR * GR; rr += GR * GT) {                                      \
                 if (row0 + rr < rows) {                                                             \
                     const u8* row = w + (first_row + row0 + rr) * row_bytes;                        \
                     for (u32 b = 0; b < len / BS_##FORMAT; b++) {                                   \
@@ -1687,7 +1712,7 @@ static_assert(CHUNK % 256 == 0, "CHUNK must be a whole number of 256-value block
             }                                                                                       \
             /* The tile's tokens for these columns, a token per warp at a time; tokens past the     */ \
             /* last are not read.                                                                   */ \
-            for (u32 t = warp; t < TILE_TOKENS; t += WARPS_TILED) {                                 \
+            for (u32 t = warp; t < WT * GT; t += GR * GT) {                                         \
                 if (token0 + t < n) {                                                               \
                     const float* src = x + (u64)(token0 + t) * cols + c0;                           \
                     for (u32 c = lane; c < len; c += 32) {                                          \
@@ -1698,23 +1723,23 @@ static_assert(CHUNK % 256 == 0, "CHUNK must be a whole number of 256-value block
             __syncthreads();                                                                        \
             /* Step 1 of the definition, continued: lane k's columns of this chunk, in order. */    \
             _Pragma("unroll 4") for (u32 c = lane; c < len; c += 32) {                              \
-                float wv[WARP_ROWS], xv[WARP_TOKENS];                                               \
-                for (u32 r = 0; r < WARP_ROWS; r++) {                                               \
+                float wv[WR], xv[WT];                                                               \
+                for (u32 r = 0; r < WR; r++) {                                                      \
                     wv[r] = ws[wr0 + r][c];                                                         \
                 }                                                                                   \
-                for (u32 t = 0; t < WARP_TOKENS; t++) {                                             \
+                for (u32 t = 0; t < WT; t++) {                                                      \
                     xv[t] = xs[wt0 + t][c];                                                         \
                 }                                                                                   \
-                for (u32 r = 0; r < WARP_ROWS; r++) {                                               \
-                    for (u32 t = 0; t < WARP_TOKENS; t++) {                                         \
+                for (u32 r = 0; r < WR; r++) {                                                      \
+                    for (u32 t = 0; t < WT; t++) {                                                  \
                         sum[r][t] = fmaf(wv[r], xv[t], sum[r][t]);                                  \
                     }                                                                               \
                 }                                                                                   \
             }                                                                                       \
             __syncthreads();                                                                        \
         }                                                                                           \
-        for (u32 r = 0; r < WARP_ROWS; r++) {                                                       \
-            for (u32 t = 0; t < WARP_TOKENS; t++) {                                                 \
+        for (u32 r = 0; r < WR; r++) {                                                              \
+            for (u32 t = 0; t < WT; t++) {                                                          \
                 float s = reduce_lanes(sum[r][t]);                                                  \
                 u32 row_i = row0 + wr0 + r, token = token0 + wt0 + t;                               \
                 if (lane == 0 && row_i < rows && token < n) {                                       \
@@ -1729,23 +1754,59 @@ static_assert(CHUNK % 256 == 0, "CHUNK must be a whole number of 256-value block
             }                                                                                       \
         }                                                                                           \
     }                                                                                               \
-    extern "C" __global__ void __launch_bounds__(32 * WARPS_TILED)                                 \
-        linear_tiled_##FORMAT(const u8* w, u64 first_row, u64 row_bytes, const float* x, float* y, \
-                              u32 cols, u32 n, u32 rows, u64 first_output) {                       \
-        tiled_##FORMAT(w, first_row, row_bytes, x, cols, n, rows,                                   \
-                       [&](u32 r, u32 t, float v) { y[first_output + (u64)r * n + t] = v; });       \
+    extern "C" __global__ void __launch_bounds__(32 * WARPS_TILED)                                  \
+        linear_tiled_##FORMAT(const u8* w, u64 first_row, u64 row_bytes, const float* x, float* y,  \
+                              u32 cols, u32 n, u32 rows, u64 first_output) {                        \
+        tiled_##FORMAT<WARP_ROWS, WARP_TOKENS, WARP_GRID_ROWS, WARP_GRID_TOKENS>(                   \
+            w, first_row, row_bytes, x, cols, n, rows,                                              \
+            [&](u32 r, u32 t, float v) { y[first_output + (u64)r * n + t] = v; });                  \
     }                                                                                               \
-    extern "C" __global__ void __launch_bounds__(32 * WARPS_TILED)                                 \
-        linear_tiled_moe_##FORMAT(const u8* w, u64 expert_rows, u64 row_offset, u64 row_bytes,     \
+    /* Run blockIdx.z of a mixture's `runs` (expert e, first, m) on tiles of GR x GT warps of WR rows by WT */ \
+    /* tokens.                                                                                              */ \
+    template <u32 WR, u32 WT, u32 GR, u32 GT>                                                       \
+    static __device__ __forceinline__ void tiled_moe_##FORMAT(                                      \
+        const u8* w, u64 expert_rows, u64 row_offset, u64 row_bytes, const u32* runs, const float* x, \
+        float* y, u64 ld, u32 cols, u32 rows, const float* scales, u32 has_scales, u32 affine) {    \
+        u32 e = runs[3 * blockIdx.z], first = runs[3 * blockIdx.z + 1], m = runs[3 * blockIdx.z + 2]; \
+        if (blockIdx.y * (WT * GT) >= m) return;                                                    \
+        float s = has_scales ? scales[e] : 1.0f;                                                    \
+        tiled_##FORMAT<WR, WT, GR, GT>(w, (u64)e * expert_rows + row_offset, row_bytes,             \
+                                       x + (u64)first * cols, cols, m, rows,                        \
+                                       [&](u32 r, u32 t, float v) {                                 \
+                                           y[(u64)(first + t) * ld + r] = affine ? v * s + 0.0f : v; \
+                                       });                                                          \
+    }                                                                                               \
+    extern "C" __global__ void __launch_bounds__(32 * WARPS_TILED)                                  \
+        linear_tiled_moe_##FORMAT(const u8* w, u64 expert_rows, u64 row_offset, u64 row_bytes,      \
                                   const u32* runs, const float* x, float* y, u64 ld, u32 cols,      \
                                   u32 rows, const float* scales, u32 has_scales, u32 affine) {      \
-        u32 e = runs[3 * blockIdx.z], first = runs[3 * blockIdx.z + 1], m = runs[3 * blockIdx.z + 2]; \
-        if (blockIdx.y * TILE_TOKENS >= m) return;                                                  \
-        float s = has_scales ? scales[e] : 1.0f;                                                    \
-        tiled_##FORMAT(w, (u64)e * expert_rows + row_offset, row_bytes, x + (u64)first * cols, cols, m, \
-                       rows, [&](u32 r, u32 t, float v) {                                           \
-                           y[(u64)(first + t) * ld + r] = affine ? v * s + 0.0f : v;                 \
-                       });                                                                          \
+        tiled_moe_##FORMAT<WARP_ROWS, WARP_TOKENS, WARP_GRID_ROWS, WARP_GRID_TOKENS>(               \
+            w, expert_rows, row_offset, row_bytes, runs, x, y, ld, cols, rows, scales, has_scales,  \
+            affine);                                                                                \
+    }                                                                                               \
+    extern "C" __global__ void __launch_bounds__(32 * WARPS_TILED)                                  \
+        linear_tiled_moe8_##FORMAT(const u8* w, u64 expert_rows, u64 row_offset, u64 row_bytes,     \
+                                   const u32* runs, const float* x, float* y, u64 ld, u32 cols,     \
+                                   u32 rows, const float* scales, u32 has_scales, u32 affine) {     \
+        tiled_moe_##FORMAT<SMALL_TILE_ROWS / WARPS_TILED, 8, WARPS_TILED, 1>(                       \
+            w, expert_rows, row_offset, row_bytes, runs, x, y, ld, cols, rows, scales, has_scales,  \
+            affine);                                                                                \
+    }                                                                                               \
+    extern "C" __global__ void __launch_bounds__(32 * WARPS_TILED)                                  \
+        linear_tiled_moe4_##FORMAT(const u8* w, u64 expert_rows, u64 row_offset, u64 row_bytes,     \
+                                   const u32* runs, const float* x, float* y, u64 ld, u32 cols,     \
+                                   u32 rows, const float* scales, u32 has_scales, u32 affine) {     \
+        tiled_moe_##FORMAT<SMALL_TILE_ROWS / WARPS_TILED, 4, WARPS_TILED, 1>(                       \
+            w, expert_rows, row_offset, row_bytes, runs, x, y, ld, cols, rows, scales, has_scales,  \
+            affine);                                                                                \
+    }                                                                                               \
+    extern "C" __global__ void __launch_bounds__(32 * WARPS_TILED)                                  \
+        linear_tiled_moe2_##FORMAT(const u8* w, u64 expert_rows, u64 row_offset, u64 row_bytes,     \
+                                   const u32* runs, const float* x, float* y, u64 ld, u32 cols,     \
+                                   u32 rows, const float* scales, u32 has_scales, u32 affine) {     \
+        tiled_moe_##FORMAT<SMALL_TILE_ROWS / WARPS_TILED, 2, WARPS_TILED, 1>(                       \
+            w, expert_rows, row_offset, row_bytes, runs, x, y, ld, cols, rows, scales, has_scales,  \
+            affine);                                                                                \
     }
 
 DEFINE_KERNELS(f32)
@@ -1828,6 +1889,7 @@ DEFINE_ONE(q6_k)
 //     Launch with grid (rows), blocks of 128 threads, 8 * cols bytes of dynamic shared memory.
 // Columns a thread copies in 16-byte loads: 4 x 128 x 4 = 2048 columns in one go; wider rows (gpt-oss 2880) 8.
 #define STAGED_PER_THREAD 8
+#ifdef TENSMATH_FORMAT_f32
 extern "C" __global__ void linear_one_staged_f32(const u8* w, u64 first_row, u64 row_bytes, const float* x, float* y,
                                                  u32 cols, u32 rows, u64 first_output, const float* bias,
                                                  u32 affine, u32 has_bias, float scale) {
@@ -1888,6 +1950,7 @@ extern "C" __global__ void linear_one_staged_f32(const u8* w, u64 first_row, u64
         y[first_output + r] = s;
     }
 }
+#endif
 DEFINE_ONE_LEGACY(mxfp4, 17)
 DEFINE_ONE_ENTRIES(mxfp4)
 
@@ -1916,6 +1979,7 @@ static __device__ __forceinline__ float round_to_half(float x) {
 
 // packing::quantize_row_q8_0 ("ref"), one warp per block of 32 values: qs[i] = roundf(x[i] / d) with
 // d = amax / 127 (multiplied by 1 / d), and d[b] the f32 value of d's f16 form.
+#ifdef TENSMATH_FORMAT_common
 extern "C" __global__ void pack_q8_0(const float* x, signed char* qs, u64 d_at, u64 blocks) {
     float* d = (float*)((u8*)qs + d_at);
     u32 lane = threadIdx.x % 32;
@@ -1929,9 +1993,11 @@ extern "C" __global__ void pack_q8_0(const float* x, signed char* qs, u64 d_at, 
     qs[b * 32 + lane] = (signed char)roundf(v * idv);
     if (lane == 0) d[b] = round_to_half(dd);
 }
+#endif
 
 // packing::quantize_row_q8_k, one warp per block of 256 values: the first value of largest magnitude mx,
 // iscale = -127 / mx, qs = min(127, rint(iscale * x)), d = 1 / iscale; a zero block for amax 0.
+#ifdef TENSMATH_FORMAT_common
 extern "C" __global__ void pack_q8_k(const float* x, signed char* qs, u64 d_at, u64 blocks) {
     float* d = (float*)((u8*)qs + d_at);
     u32 lane = threadIdx.x % 32;
@@ -1967,16 +2033,19 @@ extern "C" __global__ void pack_q8_k(const float* x, signed char* qs, u64 d_at, 
     for (u32 k = 0; k < 8; k++) qs[b * 256 + 32 * k + lane] = (signed char)fminf(127.0f, rintf(iscale * v[k]));
     if (lane == 0) d[b] = 1.0f / iscale;
 }
+#endif
 
 // PackedRows::values: what packed activations stand for, out[i] = d[i / block] * q[i] (the dequantisation of
 // Q8_0 and Q8_K), for count values. The fast mode's input for the formats llama.cpp packs but no integer kernel
 // takes (Q2_K, Q3_K, the IQ and TQ formats): their exact product then reads these values, as on the CPU
 // (`kernels::FastCpu::Dequantised`).
+#ifdef TENSMATH_FORMAT_common
 extern "C" __global__ void packed_values(const signed char* qs, u64 d_at, u32 block, float* out, u64 count) {
     const float* d = (const float*)((const u8*)qs + d_at);
     u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) out[i] = d[i / block] * (float)qs[i];
 }
+#endif
 
 // The fast products for 1 to FAST_TOKENS tokens: y[first_output + r * n + t] = the product of weight row
 // first_row + r with packed row t (qs + t * cols, its scales dq + t * cols / block), then linear_one's affine
@@ -3049,11 +3118,14 @@ static __device__ __forceinline__ void quad_rows_mxfp4(const u8* w, u64 first_ro
         y[first_output + r] = s;
     }
 }
+#ifdef TENSMATH_FORMAT_mxfp4
 extern "C" __global__ void __launch_bounds__(64)
     linear_quad_mxfp4(const u8* w, u64 first_row, u64 row_bytes, const float* x, float* y, u32 cols, u32 rows,
                       u64 first_output, const float* bias, u32 affine, u32 has_bias, float scale) {
     quad_rows_mxfp4(w, first_row, row_bytes, x, y, cols, rows, first_output, bias, affine, has_bias, scale);
 }
+#endif
+#ifdef TENSMATH_FORMAT_mxfp4
 extern "C" __global__ void __launch_bounds__(64)
     linear_quad_moe_mxfp4(const u8* w, u64 expert_rows, u64 row_bytes, const u32* ids, const float* x, u64 x_step,
                           float* y, u64 y_step, u32 cols, u32 rows, const float* scales, u32 has_scales,
@@ -3063,6 +3135,7 @@ extern "C" __global__ void __launch_bounds__(64)
     quad_rows_mxfp4(w, (u64)e * expert_rows, row_bytes, x + slot * x_step, y + slot * y_step, cols, rows, 0, y,
                     affine, 0, scale);
 }
+#endif
 
 // linear_few_quad<k>_<format>(the arguments of linear_few<k>_<format>)
 //     linear_few<k>_<format> read as linear_quad_<format> reads: thread t of a row keeps sums 4t .. 4t + 3 of
