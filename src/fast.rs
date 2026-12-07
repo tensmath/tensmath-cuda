@@ -41,6 +41,36 @@
 /// leave fewer of their tokens empty. Measured on 512-token prompts, the products' time: Llama-3.1-8B Q4_K_M
 /// 123.1 -> 119.0 ms, Qwen3-0.6B Q8_0 9.47 -> 8.60 ms; gemma-4-26B-A4B's experts 53.7 -> 68.7 ms wide.
 const MMA_WIDE_FROM: usize = 128;
+
+/// Whether a product of `n` tokens by `rows` rows takes `linear_mma_wide_<format>` (blocks of 128 tokens by 64 rows)
+/// rather than `linear_mma_<format>` (64 tokens): from MMA_WIDE_FROM tokens on, unless the narrow blocks leave the
+/// busiest multiprocessor less to do. A launch lasts as long as its busiest multiprocessor, which holds
+/// ceil(blocks / multiprocessors) blocks: 512 rows of 522 tokens are 40 wide blocks on 36 multiprocessors, so four of
+/// them take two blocks of 128 tokens, or 72 narrow ones, two of 64 tokens each. A narrow block's tokens cost more
+/// (each tile of weights is unpacked for half the tokens: 10 to 14% slower on whole tiles of large launches), counted
+/// as 15%.
+///
+/// DECISION (2026-12-07, RTX 5060 Ti): `time_tensor_core_tiles` timed both kernels on 9 shapes of Spark-X2.5 and
+/// Llama-3.1-8B, Q4_K and Q8_0, 128 to 2048 tokens (216 cases). Always wide was 0.54% over the faster choice in total,
+/// 39 cases more than 2% slower, the worst 43%; this rule 0.17%, 11 cases, the worst 8%. Counting whole waves (blocks
+/// over twice or four times the multiprocessors) did worse: 0.35%, 30 cases, the worst 42%. Splitting a launch (the
+/// whole 128-token blocks, then the rest in 64-token blocks) was 2 to 4% slower on models: two launches do not
+/// overlap their last waves.
+pub(crate) fn wide_tiles(n: usize, rows: usize, multiprocessors: usize) -> bool {
+    #[cfg(test)]
+    match FORCE_TILES.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return n >= MMA_WIDE_FROM,
+        2 => return false,
+        _ => {}
+    }
+    let busiest = |tokens: usize| (n.div_ceil(tokens) * rows.div_ceil(64)).div_ceil(multiprocessors.max(1)) * tokens;
+    // In hundredths: a narrow block's token is counted as 1.15 of a wide one's.
+    n >= MMA_WIDE_FROM && 100 * busiest(128) <= 115 * busiest(64)
+}
+
+/// For the timing test: 0 lets [`wide_tiles`] choose, 1 takes the wide kernel from MMA_WIDE_FROM tokens on, 2 never.
+#[cfg(test)]
+pub(crate) static FORCE_TILES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 use crate::driver::{Function, GpuBuffer, KernelArg, Module};
 use crate::pool::PooledBuffer;
 
@@ -388,7 +418,7 @@ impl Gpu {
         let n = packed.n;
         // (kernel, tokens a block, threads a block)
         let (kernel, tile, threads) = match (&weights.kernels.mma_wide, &weights.kernels.mma) {
-            (Some(wide), _) if n >= MMA_WIDE_FROM => (wide, 128, 256),
+            (Some(wide), _) if wide_tiles(n, rows, self.multiprocessors) => (wide, 128, 256),
             (_, Some(narrow)) => (narrow, 64, 128),
             _ => return Err(unsupported("no tensor-core kernel for these weights".into())),
         };

@@ -130,7 +130,7 @@ fn linear_ptx(name: &str) -> Option<&'static str> {
     (ptx_by_name!("linear":
         "f32", "f16", "bf16", "q4_0", "q5_0", "q8_0", "q4_k", "q5_k", "q6_k", "mxfp4", "q4_1", "q5_1",
         "iq4_nl", "q2_k", "q3_k", "iq4_xs", "iq3_xxs", "iq3_s", "iq2_xxs", "iq2_xs", "iq2_s", "iq1_s", "iq1_m",
-        "tq1_0", "tq2_0", "nvfp4", "f8"
+        "tq1_0", "tq2_0", "nvfp4", "f8", "q2_0", "q1_0"
     ))(name)
 }
 
@@ -160,7 +160,7 @@ const BF16_PTX: &str = include_str!("../kernels/bf16.ptx");
 const EXACT_PTX: &str = include_str!("../kernels/exact.ptx");
 
 /// The formats with a kernel, and the name each goes by in `linear.cu`.
-const FORMATS: [(DTypeId, &str); 27] = [
+const FORMATS: [(DTypeId, &str); 29] = [
     (DTypeId::Float32, "f32"),
     (DTypeId::Float16, "f16"),
     (DTypeId::Bfloat16, "bf16"),
@@ -193,6 +193,9 @@ const FORMATS: [(DTypeId, &str); 27] = [
     // Since 2026-12-04 (linear.cu, `weight_f8`): FP8 checkpoints converted with `--outtype auto` (ggml-org's
     // Qwen3.8-27B NVFP4 file holds 208 F8_E4M3 matrices beside its NVFP4 ones).
     (DTypeId::Float8E4m3fn, "f8"),
+    // Since 2026-12-07 (linear.cu, `weight_q2_0`, `weight_q1_0`), as the formats since 2026-11-17: PrismML's Bonsai files.
+    (DTypeId::GgmlQ2_0, "q2_0"),
+    (DTypeId::GgmlQ1_0, "q1_0"),
 ];
 
 /// GPU memory that is never given to weights: room for the working memory of the forward pass, and for what
@@ -2065,7 +2068,7 @@ pub(crate) mod tests {
         let (unit_bytes, _) = unit(dtype);
         // Where the half-precision scales of a block are; the high byte of each holds the exponent.
         let scales: &[usize] = match dtype {
-            DTypeId::GgmlQ4_0 | DTypeId::GgmlQ5_0 | DTypeId::GgmlQ8_0 => &[0],
+            DTypeId::GgmlQ4_0 | DTypeId::GgmlQ5_0 | DTypeId::GgmlQ8_0 | DTypeId::GgmlQ2_0 | DTypeId::GgmlQ1_0 => &[0],
             DTypeId::GgmlQ4K | DTypeId::GgmlQ5K => &[0, 2],
             DTypeId::GgmlQ6K => &[208],
             DTypeId::GgmlQ4_1 | DTypeId::GgmlQ5_1 => &[0, 2],
@@ -2694,12 +2697,13 @@ pub(crate) mod tests {
     #[test]
     fn what_cannot_go_to_the_gpu_is_declined_not_refused() {
         let Some((gpu, _guard)) = gpu() else { return };
-        // A format without a kernel (Q2_0), and a row that is not whole blocks: both stay on the CPU.
-        let q2_0 = DTypeId::GgmlQ2_0.info().block.expect("a block format");
-        let (bytes, values) = (q2_0.bytes as usize, q2_0.elements as usize);
-        assert!(GpuWeights::upload(&gpu, DTypeId::GgmlQ2_0, &vec![0; bytes], bytes, values).unwrap().is_none());
+        // A format without a kernel (Q8_K, the activations' packing), and a row that is not whole blocks: both stay on
+        // the CPU.
+        let q8_k = DTypeId::GgmlQ8K.info().block.expect("a block format");
+        let (bytes, values) = (q8_k.bytes as usize, q8_k.elements as usize);
+        assert!(GpuWeights::upload(&gpu, DTypeId::GgmlQ8K, &vec![0; bytes], bytes, values).unwrap().is_none());
         assert!(GpuWeights::upload(&gpu, DTypeId::GgmlQ8_0, &[0; 70], 35, 32).unwrap().is_none());
-        assert!(!gpu.supports(DTypeId::GgmlQ2_0) && gpu.supports(DTypeId::GgmlQ2K) && gpu.supports(DTypeId::GgmlNvfp4));
+        assert!(!gpu.supports(DTypeId::GgmlQ8K) && gpu.supports(DTypeId::GgmlQ2_0) && gpu.supports(DTypeId::GgmlNvfp4));
         // Weights count against the budget while they live, as the GPU memory they take (`Gpu::lasting_bytes`).
         let before = gpu.available_for_weights();
         let weights = GpuWeights::upload(&gpu, DTypeId::Float32, &[0; 4096], 128, 32).unwrap().unwrap();
@@ -3439,6 +3443,197 @@ pub(crate) mod tests {
                 let mut got = vec![0.0f32; stride * n];
                 gpu.device.download(dst.buffer(), 0, f32_bytes_mut(&mut got)).unwrap();
                 check(&got, &|r, t| t * stride + r, 0.5);
+            }
+        }
+    }
+
+    /// Not a check: the tensor-core kernels for many tokens, wide (128-token blocks) against narrow (64), on a model's
+    /// matrix shapes and prompt lengths, and which one `fast::wide_tiles` takes. The weights rotate through copies
+    /// larger than the GPU's second-level cache, as in a model. TENSMATH_CUDA_TIME_FORMATS (default q4_k,q8_0),
+    /// TENSMATH_CUDA_TIME_TOKENS and TENSMATH_CUDA_TIME_SHAPES (rows x cols, comma-separated: 2048x2048,6656x2048)
+    /// choose what is timed.
+    /// `cargo test --release --lib tests::time_tensor_core_tiles -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore = "a measurement, run by hand"]
+    fn time_tensor_core_tiles() {
+        use std::sync::atomic::Ordering;
+        let Some((gpu, _guard)) = gpu() else { return };
+        let list = |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
+        let formats = list("TENSMATH_CUDA_TIME_FORMATS", "q4_k,q8_0");
+        let tokens: Vec<usize> =
+            list("TENSMATH_CUDA_TIME_TOKENS", "128,200,256,300,384,450,522,640,768,1024,1500,2048")
+                .split(',')
+                .filter_map(|n| n.parse().ok())
+                .collect();
+        let shapes: Vec<(usize, usize)> = list(
+            "TENSMATH_CUDA_TIME_SHAPES",
+            "512x2048,2048x2048,3072x2048,6656x2048,2048x6656,1024x4096,4096x4096,14336x4096,4096x14336",
+        )
+        .split(',')
+        .filter_map(|s| s.split_once('x').and_then(|(r, c)| Some((r.parse().ok()?, c.parse().ok()?))))
+        .collect();
+        const COLD_BYTES: usize = 100_000_000;
+        let mut wrong = 0;
+        for (dtype, name) in FORMATS.into_iter().filter(|(_, name)| formats.split(',').any(|f| f == *name)) {
+            for &(rows, cols) in &shapes {
+                let (unit_bytes, unit_values) = unit(dtype);
+                let row_bytes = cols / unit_values * unit_bytes;
+                let mut bytes = noise(42, rows * row_bytes);
+                tame_scales(dtype, &mut bytes);
+                let copies: Vec<GpuWeights> = (0..COLD_BYTES.div_ceil(bytes.len()).max(2))
+                    .map(|_| GpuWeights::upload(&gpu, dtype, &bytes, row_bytes, cols).unwrap().unwrap())
+                    .collect();
+                for &n in &tokens {
+                    let Some(packing) = Gpu::products_fast_cover(&[(&copies[0], 0, rows)], n) else {
+                        eprintln!("skipped, no tensor-core kernels on this GPU");
+                        return;
+                    };
+                    let x: Vec<f32> = noise(7, n * cols).iter().map(|&b| (f32::from(b) - 127.5) / 50.0).collect();
+                    let mut x_gpu = gpu.scratch.take(4 * x.len()).unwrap();
+                    gpu.device.upload(f32_bytes(&x), x_gpu.buffer_mut(), 0).unwrap();
+                    let packed = gpu.pack(x_gpu.buffer(), 0, n, cols, packing).unwrap();
+                    let mut y = gpu.scratch.take(4 * rows * n).unwrap();
+                    let mut time = |force: u8| {
+                        fast::FORCE_TILES.store(force, Ordering::Relaxed);
+                        let reps = 4 * copies.len();
+                        let mut best = f64::INFINITY;
+                        for _ in 0..3 {
+                            gpu.device.synchronize().unwrap();
+                            let start = std::time::Instant::now();
+                            for r in 0..reps {
+                                gpu.products_fast(&[(&copies[r % copies.len()], 0, rows)], &packed, y.buffer_mut())
+                                    .unwrap();
+                            }
+                            gpu.device.synchronize().unwrap();
+                            best = best.min(start.elapsed().as_secs_f64() / reps as f64);
+                        }
+                        fast::FORCE_TILES.store(0, Ordering::Relaxed);
+                        best * 1e6
+                    };
+                    let (wide, narrow) = (time(1), time(2));
+                    let picked_wide =
+                        fast::wide_tiles(n, rows, gpu.device.info().multiprocessors.unwrap_or(1) as usize);
+                    let picked = if picked_wide { wide } else { narrow };
+                    let best = wide.min(narrow);
+                    let mark = if picked > best * 1.02 {
+                        wrong += 1;
+                        "  <- the other is faster"
+                    } else {
+                        ""
+                    };
+                    eprintln!(
+                        "{name:5} {rows:5} x {cols:5}, {n:4} tokens: wide {wide:8.1} us, narrow {narrow:8.1} us, takes {}{mark}",
+                        if picked_wide { "wide" } else { "narrow" }
+                    );
+                }
+            }
+        }
+        eprintln!("{wrong} choices more than 2% slower than the other kernel");
+    }
+
+    /// The experts' tensor-core products (`products_moe_fast`) give the CPU's bits, for runs of 1 to 130 tokens (one
+    /// block of 64 tokens, part of one, or more), several to an expert, rows that start inside an expert and end
+    /// inside a block of 64, and outputs at a stride wider than the rows.
+    #[test]
+    fn expert_products_are_the_cpus() {
+        let Some((gpu, _guard)) = gpu() else { return };
+        let (n_expert, expert_rows, row_offset, rows) = (4, 80, 3, 70);
+        let sizes = [1usize, 15, 16, 17, 32, 33, 63, 64, 65, 130];
+        let n: usize = sizes.iter().sum();
+        let ld = rows + 3;
+        for (i, dtype) in [
+            DTypeId::GgmlQ4_0,
+            DTypeId::GgmlQ5_0,
+            DTypeId::GgmlQ8_0,
+            DTypeId::GgmlQ4K,
+            DTypeId::GgmlQ5K,
+            DTypeId::GgmlQ6K,
+            DTypeId::GgmlMxfp4,
+            DTypeId::GgmlQ3K,
+            DTypeId::GgmlIq4Nl,
+            DTypeId::GgmlIq4Xs,
+            DTypeId::GgmlQ2K,
+            DTypeId::GgmlIq2Xxs,
+            DTypeId::GgmlIq2Xs,
+            DTypeId::GgmlIq2S,
+            DTypeId::GgmlIq3Xxs,
+            DTypeId::GgmlIq3S,
+            DTypeId::GgmlIq1S,
+            DTypeId::GgmlIq1M,
+            DTypeId::GgmlTq1_0,
+            DTypeId::GgmlTq2_0,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (unit_bytes, unit_values) = unit(dtype);
+            // A row of whole chunks, and for the 32-value formats one that ends inside a chunk (11 blocks).
+            let widths: &[usize] = if unit_values == 32 { &[256, 352] } else { &[256] };
+            for &cols in widths {
+                let row_bytes = cols / unit_values * unit_bytes;
+                let mut bytes = noise(1700 + i as u64 + cols as u64, n_expert * expert_rows * row_bytes);
+                tame_scales(dtype, &mut bytes);
+                let w = GpuWeights::upload(&gpu, dtype, &bytes, row_bytes, cols).unwrap().unwrap();
+                let Some(packing) = Gpu::products_fast_cover(&[(&w, 0, rows)], n) else {
+                    eprintln!("skipped, no tensor-core kernels on this GPU");
+                    return;
+                };
+                let x: Vec<f32> =
+                    noise(1800 + i as u64, n * cols).iter().map(|&b| (f32::from(b) - 127.5) / 50.0).collect();
+                let mut x_gpu = gpu.scratch.take(4 * x.len()).unwrap();
+                gpu.device.upload(f32_bytes(&x), x_gpu.buffer_mut(), 0).unwrap();
+                let packed = gpu.pack(x_gpu.buffer(), 0, n, cols, packing).unwrap();
+                // Run k: expert k % n_expert, the next sizes[k] tokens.
+                let mut runs = Vec::new();
+                let mut first = 0;
+                for (k, &m) in sizes.iter().enumerate() {
+                    runs.push((k % n_expert, first, m));
+                    first += m;
+                }
+                let table_bytes: Vec<u8> =
+                    runs.iter().flat_map(|&(e, f, m)| [e, f, m]).flat_map(|v| (v as u32).to_le_bytes()).collect();
+                let mut table = gpu.scratch.take(table_bytes.len()).unwrap();
+                gpu.device.upload(&table_bytes, table.buffer_mut(), 0).unwrap();
+                let mut y = gpu.scratch.take(4 * n * ld).unwrap();
+                gpu.products_moe_fast(
+                    &w,
+                    n_expert,
+                    expert_rows,
+                    row_offset,
+                    rows,
+                    &runs,
+                    table.buffer(),
+                    0,
+                    &packed,
+                    y.buffer_mut(),
+                    ld,
+                    None,
+                    false,
+                )
+                .unwrap();
+                let mut got = vec![0.0f32; n * ld];
+                gpu.device.download(y.buffer(), 0, f32_bytes_mut(&mut got)).unwrap();
+                for &(e, first, m) in &runs {
+                    let cpu_packed =
+                        tensmath::packing::PackedRows::pack(&x[first * cols..(first + m) * cols], m, cols, packing);
+                    let start = (e * expert_rows + row_offset) * row_bytes;
+                    let mut want = vec![0.0f32; rows * m];
+                    tensmath::packed::products(
+                        dtype,
+                        &bytes[start..start + rows * row_bytes],
+                        row_bytes,
+                        &cpu_packed,
+                        &mut want,
+                    );
+                    let differ = (0..rows)
+                        .flat_map(|r| (0..m).map(move |t| (r, t)))
+                        .filter(|&(r, t)| got[(first + t) * ld + r].to_bits() != want[r * m + t].to_bits())
+                        .count();
+                    assert_eq!(
+                        differ, 0,
+                        "{dtype:?}, {cols} columns, a run of {m} tokens: {differ} outputs differ from the CPU's"
+                    );
+                }
             }
         }
     }

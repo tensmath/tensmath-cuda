@@ -101,10 +101,15 @@ static __device__ __forceinline__ float int_to_float(int i) {
 
 // An int of magnitude below 2^22 as float, exactly, without the conversion unit (slow on most GPUs): the bits
 // 0x4B400000 + i are the float 1.5 * 2^23 + i, and the subtraction of 1.5 * 2^23 is exact.
+#define FLOAT_BIAS 0x4B400000
 static __device__ __forceinline__ float small_int_to_float(int i) {
     float x;
-    asm("mov.b32 %0, %1;" : "=f"(x) : "r"(0x4B400000 + i));
+    asm("mov.b32 %0, %1;" : "=f"(x) : "r"(FLOAT_BIAS + i));
     return x - 12582912.0f;
+}
+// The same for a sum the tensor cores started from FLOAT_BIAS (biased = FLOAT_BIAS + i), which saves the addition.
+static __device__ __forceinline__ float biased_int_to_float(int biased) {
+    return __int_as_float(biased) - 12582912.0f;
 }
 
 static __device__ __forceinline__ int dp4a(int a, int b, int c) {
@@ -945,6 +950,13 @@ static __device__ __forceinline__ void mma_k32_s8(int* d, const u32* a, const u3
                  : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(0));
 }
+// The same, the sums added to c (exact in int32 while they stay within it).
+static __device__ __forceinline__ void mma_k32_s8_from(int* d, const u32* a, const u32* b, int c) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%10,%10,%10,%10};"
+                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(c));
+}
 static __device__ __forceinline__ void mma_k32_u8(int* d, const u32* a, const u32* b) {
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%10,%10,%10,%10};"
@@ -972,7 +984,13 @@ static __device__ __forceinline__ void mma_k16_u8s8(int* d, u32 a0, u32 a1, u32 
 // 2: Q6_K, Q3_K, IQ2_XS, IQ2_S, IQ1_M, TQ (signed values, integer scales per 16); 3: Q2_K (codes, scales and
 // minimums per 16); 4: IQ4_XS, IQ2_XXS, IQ3_XXS, IQ3_S, IQ1_S (signed values, scales per 32: half the tensor-core
 // instructions of 2, the same integers).
-#define DEFINE_MMA(FORMAT, KIND)                                                                              \
+// BIASED (KIND 0 only): the tensor cores start each block's sum from FLOAT_BIAS, so that it comes out as the bits of
+// a float (a block's sum is below 32 * 128 * 128 = 2^19 in magnitude) and the integer addition of small_int_to_float
+// is saved; the same values. DECISION: Q4_0 and MXFP4 (2026-12-07, prompts A/B on the RTX 5060 Ti: gemma-4-26b's Q4_0
+// matrices 9% faster and its prompt 3%, gpt-oss's prompt 2%); not Q8_0 (Spark-X2.5's prompt 2% slower); Q5_0 and
+// IQ4_NL not measured, so left as they were.
+#define DEFINE_MMA(FORMAT, KIND) DEFINE_MMA_BIASED(FORMAT, KIND, 0)
+#define DEFINE_MMA_BIASED(FORMAT, KIND, BIASED)                                                               \
     /* The product of rows first_row + row0 .. of the weights with packed tokens token0 .., the block's tile */ \
     /* (token0, row0 from blockIdx.x, y); each result goes to out(r, t, value). */                            \
     template <u32 TN, typename Out>                                                                           \
@@ -1037,12 +1055,19 @@ static __device__ __forceinline__ void mma_k16_u8s8(int* d, u32 a0, u32 a1, u32 
                         float w0 = t.wd[r0][kk], w1 = t.wd[r1][kk];                                           \
                         _Pragma("unroll") for (u32 j = 0; j < 4; j++) {                                       \
                             int d[4];                                                                         \
-                            mma_k32_s8(d, a[i], b[j]);                                                        \
+                            float f[4];                                                                       \
+                            if (BIASED) {                                                                     \
+                                mma_k32_s8_from(d, a[i], b[j], FLOAT_BIAS);                                   \
+                                _Pragma("unroll") for (u32 e = 0; e < 4; e++) f[e] = biased_int_to_float(d[e]); \
+                            } else {                                                                          \
+                                mma_k32_s8(d, a[i], b[j]);                                                    \
+                                _Pragma("unroll") for (u32 e = 0; e < 4; e++) f[e] = small_int_to_float(d[e]); \
+                            }                                                                                 \
                             float2 xd = *(const float2*)&tx.xd[kk][tb + 8 * j + 2 * tig];                      \
-                            acc[i][j][0] = fmaf(w0 * xd.x, small_int_to_float(d[0]), acc[i][j][0]);           \
-                            acc[i][j][1] = fmaf(w0 * xd.y, small_int_to_float(d[1]), acc[i][j][1]);           \
-                            acc[i][j][2] = fmaf(w1 * xd.x, small_int_to_float(d[2]), acc[i][j][2]);           \
-                            acc[i][j][3] = fmaf(w1 * xd.y, small_int_to_float(d[3]), acc[i][j][3]);           \
+                            acc[i][j][0] = fmaf(w0 * xd.x, f[0], acc[i][j][0]);                               \
+                            acc[i][j][1] = fmaf(w0 * xd.y, f[1], acc[i][j][1]);                               \
+                            acc[i][j][2] = fmaf(w1 * xd.x, f[2], acc[i][j][2]);                               \
+                            acc[i][j][3] = fmaf(w1 * xd.y, f[3], acc[i][j][3]);                               \
                         }                                                                                     \
                     } else if ((KIND) == 1) {                                                                 \
                         u32 s = 4 * (c % 2) + kk;                                                             \
@@ -1180,7 +1205,7 @@ static __device__ __forceinline__ void mma_k16_u8s8(int* d, u32 a0, u32 a1, u32 
                          });                                                                                  \
     }
 
-DEFINE_MMA(q4_0, 0)
+DEFINE_MMA_BIASED(q4_0, 0, 1)
 DEFINE_MMA(q5_0, 0)
 DEFINE_MMA(q8_0, 0)
 DEFINE_MMA(q4_k, 1)
@@ -1199,4 +1224,4 @@ DEFINE_MMA(iq1_s, 4)
 DEFINE_MMA(iq1_m, 2)
 DEFINE_MMA(tq1_0, 2)
 DEFINE_MMA(tq2_0, 2)
-DEFINE_MMA(mxfp4, 0)
+DEFINE_MMA_BIASED(mxfp4, 0, 1)

@@ -735,6 +735,35 @@ static __device__ __forceinline__ float weight_nvfp4(const u8* row, u32 i) {
 #define UNROLL_ONE_nvfp4 4
 GROUP_BY_VALUE(nvfp4)
 
+// small::dequant_q2_0 (since 2026-12-07): blocks of 64 values in 18 bytes, `f16 d; u8 qs[16]`, four 2-bit codes a byte,
+// the least significant first; y = (code - 1) * d, exact in float32 (d is a half, the factor -1 to 2). PrismML's
+// Bonsai files (Hadamard-folded, `prism.hadamard.*`).
+static __device__ __forceinline__ float weight_q2_0(const u8* row, u32 i) {
+    const u8* b = row + 18ull * (i / 64);
+    u32 j = i % 64;
+    int code = (int)((__ldcs(b + 2 + j / 4) >> (2 * (j % 4))) & 3u);
+    return (float)(code - 1) * half_to_float(le16(b));
+}
+#define BS_q2_0 64
+#define LANES_UNIT_q2_0 128
+#define UNROLL_q2_0 2
+#define UNROLL_ONE_q2_0 4
+GROUP_BY_VALUE(q2_0)
+
+// small::dequant_q1_0 (since 2026-12-07): blocks of 128 values in 18 bytes, `f16 d; u8 qs[16]`; value j is d where bit
+// j % 8 of byte j / 8 is set and -d where it is clear.
+static __device__ __forceinline__ float weight_q1_0(const u8* row, u32 i) {
+    const u8* b = row + 18ull * (i / 128);
+    u32 j = i % 128;
+    float d = half_to_float(le16(b));
+    return ((__ldcs(b + 2 + j / 8) >> (j % 8)) & 1u) ? d : -d;
+}
+#define BS_q1_0 128
+#define LANES_UNIT_q1_0 128
+#define UNROLL_q1_0 1
+#define UNROLL_ONE_q1_0 2
+GROUP_BY_VALUE(q1_0)
+
 // dtype::f8_e4m3_to_f32 (since 2026-12-04): one byte a value, OCP FP8 E4M3 (sign bit 7, exponent bits 3..6 with bias 7,
 // mantissa bits 0..2): NaN for 0x7F and 0xFF (no infinities), m * 2^-9 when the exponent e is 0, else (1 + m / 8) *
 // 2^(e - 7), negated with the sign bit. Every value is exact in float32, so these are the decoder's bits however they
@@ -1836,6 +1865,8 @@ DEFINE_KERNELS(tq1_0)
 DEFINE_KERNELS(tq2_0)
 DEFINE_KERNELS(nvfp4)
 DEFINE_KERNELS(f8)
+DEFINE_KERNELS(q2_0)
+DEFINE_KERNELS(q1_0)
 
 DEFINE_TILED(f32)
 DEFINE_TILED(f16)
@@ -1864,6 +1895,8 @@ DEFINE_TILED(tq1_0)
 DEFINE_TILED(tq2_0)
 DEFINE_TILED(nvfp4)
 DEFINE_TILED(f8)
+DEFINE_TILED(q2_0)
+DEFINE_TILED(q1_0)
 
 DEFINE_ONE(f32)
 DEFINE_ONE(f16)
@@ -3500,3 +3533,5 @@ DEFINE_ONE_BODY(tq2_0)
 DEFINE_ONE_ENTRIES(tq2_0)
 DEFINE_ONE(nvfp4)
 DEFINE_ONE(f8)
+DEFINE_ONE(q2_0)
+DEFINE_ONE(q1_0)

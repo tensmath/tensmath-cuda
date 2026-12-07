@@ -1,6 +1,6 @@
 [package]
 name = "tensmath-cuda"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 rust-version = "1.99"
 description = "tensmath on NVIDIA GPUs: model weights kept in GPU memory in their file's format, matrix products in both of tensmath's modes for every format, and the operations on rows, each the bits of tensmath's CPU definition."

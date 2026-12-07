@@ -1,5 +1,17 @@
 # Changes
 
+## 0.2.2
+
+- Q2_0 and Q1_0 weights on the GPU (PrismML's Bonsai files), in both modes: the exact products, and in the fast mode
+  the packed activations, dequantised, with the exact products, as on the CPU. They were left on the CPU.
+- The fast products of Q4_0 and MXFP4 weights for many tokens (`Gpu::products_fast`, `Gpu::products_moe_fast`) save
+  an integer addition for each value: the same results, prompts 2 to 3% faster on gemma-4-26b (Q4_0) and gpt-oss-20b
+  (MXFP4) on an RTX 5060 Ti. Q8_0's are unchanged, which this made slower.
+- Products of many tokens (`Gpu::products_fast`) choose blocks of 64 or 128 tokens by which leaves the busiest
+  multiprocessor less to do, where 128 were taken from 128 tokens on: the same results, prompts up to 4% faster
+  (Spark-X2.5 4%, phi-3.5-mini 3%, ling-3.0-tiny 3%, Llama-3.1-8B 1% at about 520 tokens on an RTX 5060 Ti), none
+  slower on the 20 models measured.
+
 ## 0.2.1
 
 - A format's kernels are loaded when weights of that format are first used, from a file of their own, where every

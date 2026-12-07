@@ -8,7 +8,7 @@ NVIDIA GPU. A weight matrix is copied to the GPU's memory in the format its mode
 products with rows of activations are computed there, as are the operations on rows between the products.
 
 - **Weights in their file's format:** F32, F16, BF16, FP8, and ggml's block formats (Q4_0 to Q8_0, Q2_K to Q6_K,
-  the IQ and ternary formats, MXFP4, NVFP4): 27 formats with kernels. Nothing is dequantised in memory.
+  the IQ and ternary formats, Q2_0 and Q1_0, MXFP4, NVFP4): 29 formats with kernels. Nothing is dequantised in memory.
 - **Exact products:** each value is the bits of tensmath's dot product of the decoded row and the activations, on
   every GPU it supports (below).
 - **Fast products:** tensmath's fast mode (llama.cpp's packed 8-bit activations and integer products per block);
