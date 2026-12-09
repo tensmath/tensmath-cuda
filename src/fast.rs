@@ -302,7 +302,30 @@ pub fn launch_products_fast(
 /// tensor cores do (mma.cu), where the GPU has them.
 pub const FAST_TOKENS: usize = 16;
 
+/// From this many tokens a product with packed inputs goes to the tensor cores where its weights have their
+/// kernels ([`Gpu::fast_takes_tiles`]); below it, and up to [`FAST_TOKENS`] less one where they have not, the
+/// integer kernels take it. Both compute the same values (the integer products of each block, then the float steps
+/// in the blocks' order), so a check of a few proposed tokens gives each token the bits it gets alone.
+///
+/// DECISION: 9. On an RTX 50 series card (16 GB), a reply repeating 2,400 characters of its prompt, which prompt
+/// lookup proposes nearly whole: with at most 8 and 14 proposals a check, Llama-3.1-8B Q4_K_M went from 228 and 223
+/// tokens a second to 268 and 310, and every format tried gained or held: IQ4_XS on Llama-3.2-1B 763 -> 1,281 at 14,
+/// Q3_K 1,018 -> 1,257, Q2_K 679 -> 892, gemma-4-E2B's Q8_0 323 -> 430, gemma-4-26B-A4B's Q4_0 186 -> 240, TQ2_0 and
+/// gpt-oss-20b's MXFP4 unchanged. The tensor cores from 5 tokens lost to the integer kernels at 8 proposals (248 against
+/// 252), from 3 at 3 (138 against 200): a tile of 64 tokens costs about what 9 tokens cost the integer kernels, which
+/// read the weights once a token group. BF16 weights keep [`FAST_TOKENS`]: their tensor-core products add in another
+/// order than their one-token products.
+pub const TILES_FROM_TOKENS: usize = 9;
+
 impl Gpu {
+    /// Whether a fast product of `weights` with `n` packed tokens goes to the tensor cores: from [`FAST_TOKENS`]
+    /// tokens always (no integer kernel takes as many), from [`TILES_FROM_TOKENS`] where the weights have the
+    /// tensor-core kernels.
+    #[must_use]
+    pub fn fast_takes_tiles(weights: &GpuWeights, n: usize) -> bool {
+        n >= FAST_TOKENS || (n >= TILES_FROM_TOKENS && weights.kernels.mma.is_some())
+    }
+
     /// Whether [`Gpu::products_fast`] can compute `parts` for `n` tokens, and with which packing: every part
     /// reads the same packing and has the same width; below [`FAST_TOKENS`] tokens the integer kernels take
     /// them, from [`FAST_TOKENS`] on the tensor-core kernels, which every part must have.
@@ -315,8 +338,8 @@ impl Gpu {
     }
 
     /// The fast products of `parts` with all `packed.n` packed tokens, laid out as the exact kernels lay them
-    /// out (each part's rows, each row's tokens): with the integer kernels below [`FAST_TOKENS`] tokens, on the
-    /// tensor cores from there on.
+    /// out (each part's rows, each row's tokens): on the tensor cores where [`Gpu::fast_takes_tiles`] says so,
+    /// with the integer kernels otherwise.
     ///
     /// # Errors
     ///
@@ -356,7 +379,7 @@ impl Gpu {
             if rows == 0 || n == 0 {
                 continue;
             }
-            if n < FAST_TOKENS {
+            if !Self::fast_takes_tiles(weights, n) {
                 // The kernel with the fewest running sums that holds n tokens: kept in registers, more of its
                 // warps fit a multiprocessor (2 tokens took the registers of 16 before `linear_fast_few`).
                 let few = weights.kernels.fast_few.as_ref();
@@ -580,13 +603,14 @@ impl Gpu {
 
     /// The fast products of rows `first_row .. first_row + rows` of `weights` with all `packed.n` packed
     /// tokens, on the tensor cores, written where `laid` says, with its affine step: what
-    /// [`Gpu::products_fast`] and then `finish` write, in the product's own launch. From [`FAST_TOKENS`]
-    /// tokens on, for weights with a tensor-core kernel.
+    /// [`Gpu::products_fast`] and then `finish` write, in the product's own launch. Where
+    /// [`Gpu::fast_takes_tiles`] says so: from [`TILES_FROM_TOKENS`] tokens on, for weights with a tensor-core
+    /// kernel.
     ///
     /// # Errors
     ///
-    /// [`Error::Unsupported`] when [`Gpu::products_fast_cover`] does not cover the part, there are fewer
-    /// than [`FAST_TOKENS`] tokens, or the rows are not in the matrix; [`Error::OutOfBounds`] if `dst` is
+    /// [`Error::Unsupported`] when [`Gpu::products_fast_cover`] does not cover the part, the products do not go to
+    /// the tensor cores ([`Gpu::fast_takes_tiles`]), or the rows are not in the matrix; [`Error::OutOfBounds`] if `dst` is
     /// short; [`Error::Driver`] if the driver fails.
     #[doc(hidden)]
     pub fn product_mma_laid(
@@ -600,7 +624,7 @@ impl Gpu {
     ) -> Result<()> {
         let n = packed.n;
         let covered = Self::products_fast_cover(&[(weights, first_row, rows)], n) == Some(packed.packing);
-        if !covered || n < FAST_TOKENS || weights.cols != packed.cols {
+        if !covered || !Self::fast_takes_tiles(weights, n) || weights.cols != packed.cols {
             return Err(Error::Unsupported {
                 detail: "these products have no tensor-core kernel for this packing".into(),
             });

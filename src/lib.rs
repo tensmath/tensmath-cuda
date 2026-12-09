@@ -104,7 +104,7 @@ mod ops;
 
 pub use fast::Rewrite;
 pub use fast::launch_products_fast;
-pub use fast::{FAST_TOKENS, Packed, Packing};
+pub use fast::{FAST_TOKENS, Packed, Packing, TILES_FROM_TOKENS};
 pub use ops::GpuVec;
 #[doc(hidden)]
 pub use ops::{BLOCK, OpsKernels, grid, need, u32_of};
@@ -3289,8 +3289,8 @@ pub(crate) mod tests {
     fn tensor_core_products_are_the_packed_product() {
         let Some((gpu, _guard)) = gpu() else { return };
         let (rows, cols) = (100, 512);
-        // 5 tokens take the integer kernels, 70 the tensor cores.
-        for n in [5usize, 70] {
+        // 5 tokens take the integer kernels, 9 and 70 the tensor cores.
+        for n in [5usize, 9, 70] {
             for (i, dtype) in [
                 DTypeId::GgmlQ4_0,
                 DTypeId::GgmlQ5_0,
@@ -3677,7 +3677,9 @@ pub(crate) mod tests {
                 let mut bytes = noise(900 + i as u64 + cols as u64, rows * row_bytes);
                 tame_scales(dtype, &mut bytes);
                 let w = GpuWeights::upload(&gpu, dtype, &bytes, row_bytes, cols).unwrap().unwrap();
-                for n in [16usize, 70, 129] {
+                // 9 and 15: the fewest tokens the tensor cores take (TILES_FROM_TOKENS), and the most below
+                // FAST_TOKENS, in a tile of 64 mostly empty.
+                for n in [9usize, 15, 16, 70, 129] {
                     let Some(packing) = Gpu::products_fast_cover(&[(&w, 0, rows)], n) else {
                         eprintln!("skipped, no tensor-core kernels on this GPU");
                         return;
@@ -3737,7 +3739,8 @@ pub(crate) mod tests {
             tame_scales(dtype, &mut bytes);
             let w = GpuWeights::upload(&gpu, dtype, &bytes, row_bytes, cols).unwrap().unwrap();
             let part = [(&w, first, take)];
-            for n in [16usize, 40, 129] {
+            // 9: the fewest tokens the tensor cores lay out (TILES_FROM_TOKENS).
+            for n in [9usize, 16, 40, 129] {
                 let x: Vec<f32> =
                     noise(400 + i as u64, n * cols).iter().map(|&b| (f32::from(b) - 127.5) / 50.0).collect();
                 let mut x_gpu = gpu.scratch.take(4 * x.len()).unwrap();

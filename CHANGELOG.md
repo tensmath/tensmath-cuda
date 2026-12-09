@@ -1,5 +1,14 @@
 # Changes
 
+## 0.2.3
+
+- Fast products of 9 to 15 tokens go to the tensor cores where the weights have their kernels (`TILES_FROM_TOKENS`,
+  `Gpu::fast_takes_tiles`), not only from 16: the same values (the CPU's bits, as from 16), and checks of several
+  proposed tokens faster. A reply repeating its prompt with 14 tokens proposed at a time went from 223 to 310 tokens a
+  second on Llama-3.1-8B Q4_K_M, from 763 to 1,281 on Llama-3.2-1B in IQ4_XS, from 323 to 430 on gemma-4-E2B (Q8_0),
+  on an RTX 5060 Ti; no format measured was slower. BF16 weights, and GPUs without the tensor-core kernels, keep
+  the integer kernels up to 15 tokens.
+
 ## 0.2.2
 
 - Q2_0 and Q1_0 weights on the GPU (PrismML's Bonsai files), in both modes: the exact products, and in the fast mode

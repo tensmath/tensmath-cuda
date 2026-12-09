@@ -1,4 +1,4 @@
-# The check for each push and each pull request: `make check` (formatting, the ASCII rule, the kernels' lookup tables,
+# The check for each push to main and each pull request: `make check` (formatting, the ASCII rule, the kernels' lookup tables,
 # clippy, the docs and the tests, plainly and optimised) on x86-64 and AArch64 Linux, and `make targets` (clippy for
 # Windows).
 #
@@ -9,6 +9,9 @@
 name: check
 on:
   push:
+    # main alone: a release branch is checked by its pull request's run (a run for its push as well was a
+    # second check of the same commit, which once waited on a macOS runner for half an hour).
+    branches: [main]
   pull_request:
 permissions:
   contents: read
