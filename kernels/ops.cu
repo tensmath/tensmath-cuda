@@ -222,23 +222,30 @@ extern "C" __global__ void round_bf16(const float* x, float* y, u64 count) {
 // The Hadamard rotation (tensmath's hadamard, as llama.cpp rotates a quantised cache): every chunk of n values (n a power of
 // two, at most 1024) of x, a block of n threads per chunk: y = x * (1 / sqrt(n)) first, then the butterflies of span 1, 2,
 // 4, ... ((u, v) -> (u + v, u - v)), each a float32 operation, as ggml's CPU transform. Its own inverse.
+// The butterflies of span below 32 go between the lanes of a warp (each lane holds its value: the lower of a pair takes
+// u + v, the upper u - v: the same operations), the larger ones through shared memory, a barrier each; before, every
+// span took a barrier (n = 128: 7 against 2).
 extern "C" __global__ void fwht_chunks(float* x, u64 chunks, u32 n) {
     __shared__ float s[1024];
     u64 c = blockIdx.x;
     u32 t = threadIdx.x;
     if (c >= chunks) return;
     float scale = 1.0f / sqrtf((float)n);
-    s[t] = x[c * n + t] * scale;
-    for (u32 span = 1; span < n; span *= 2) {
-        __syncthreads();
-        if ((t & span) == 0) {
-            float u = s[t], v = s[t + span];
-            s[t] = u + v;
-            s[t + span] = u - v;
-        }
+    float v = x[c * n + t] * scale;
+    // A chunk of fewer than 32 is a block of fewer threads: only they take part (their partners t ^ span are below n).
+    const u32 lanes = n >= 32 ? 0xffffffffu : (1u << n) - 1u;
+    for (u32 span = 1; span < 32 && span < n; span *= 2) {
+        float other = __shfl_xor_sync(lanes, v, span);
+        v = (t & span) == 0 ? v + other : other - v;
     }
-    __syncthreads();
-    x[c * n + t] = s[t];
+    for (u32 span = 32; span < n; span *= 2) {
+        __syncthreads();
+        s[t] = v;
+        __syncthreads();
+        float other = s[t ^ span];
+        v = (t & span) == 0 ? v + other : other - v;
+    }
+    x[c * n + t] = v;
 }
 
 // tensmath::ops::swiglu: g = g / (1 + exp(-g)) * u, in place on g.

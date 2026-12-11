@@ -2307,12 +2307,17 @@ static __device__ __forceinline__ void fast_iq4_xs(FAST_ARGS) {
         int ls = (int)(((b[4 + i / 2] >> (4 * (i % 2))) & 0x0Fu) | (((sh >> (2 * i)) & 3u) << 4)) - 32;
         float d = half_to_float(le16(b));
         FOR_TOKENS(256)
-            const int* a = (const int*)(qt + 256ull * blk + 32 * i);
+            // The sub-block's 32 packed values in two 16-byte loads (as fast_q4_k reads them), not eight of 4
+            // bytes: with several tokens the loads, not the weights, held the kernel (Llama-3.1-8B, 4 tokens:
+            // 78 us against Q4_K's 47). The same sums in the same order.
+            const int4* a = (const int4*)(qt + 256ull * blk + 32 * i);
+            int4 alo = a[0], ahi = a[1];
+            int al[4] = {alo.x, alo.y, alo.z, alo.w}, ah[4] = {ahi.x, ahi.y, ahi.z, ahi.w};
             int s = 0;
 #pragma unroll
             for (u32 x = 0; x < 4; x++) {
-                s = dp4a(lo[x], a[x], s);
-                s = dp4a(hi[x], a[4 + x], s);
+                s = dp4a(lo[x], al[x], s);
+                s = dp4a(hi[x], ah[x], s);
             }
             acc[t] += d * dt[blk] * (float)(s * ls);
         }

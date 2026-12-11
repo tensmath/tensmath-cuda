@@ -1,5 +1,21 @@
 # Changes
 
+## 0.2.4
+
+- Faster products of many tokens (prompts) for Q4_K and Q5_K weights: the wide tensor-core kernel
+  (`linear_mma_wide_<format>`, 128 tokens or more) takes blocks of 128 weight rows for them, so that all 256 threads
+  read and unpack the weights (half of them did with blocks of 64). The same values. Llama-3.1-8B Q4_K_M's prompts are
+  5% faster at 2,000 to 8,000 tokens, gemma-4-E2B Q5_K_M's 5% at 500, on an RTX 5060 Ti. The other formats keep
+  blocks of 64 rows, which timed faster for them, and the choice between the wide and the narrow kernel was refitted
+  for both (1,456 timed cases).
+- Faster checks of proposed tokens for IQ4_XS weights: the fast products of 2 to 15 tokens read each token's packed
+  values in two 16-byte loads, not eight of 4 bytes. The same values. On Llama-3.1-8B (IQ4_XS) a 4-token check went
+  from 78 to 47 microseconds a launch, and replies drafted 3 tokens at a time from 101 to 137 tokens a second, as fast
+  as Q4_K's.
+- The Hadamard rotation (`Gpu::fwht`) takes its butterflies of span below 32 between the lanes of a warp, a block
+  barrier only for the larger ones: the same values, fewer waits (chunks of 128: 2 barriers, not 7).
+- The tests compare the wide tensor-core kernel with the CPU too (it was never taken at their sizes).
+
 ## 0.2.3
 
 - Fast products of 9 to 15 tokens go to the tensor cores where the weights have their kernels (`TILES_FROM_TOKENS`,

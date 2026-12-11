@@ -77,6 +77,33 @@ typedef unsigned long long u64;
 #include "iq.cuh"
 
 #define TILE_M 64
+// The weight rows of a block of linear_mma_wide_<format>: 128 for Q4_K and Q5_K, where every one of its 256 threads then
+// reads and unpacks weights, two to a row, and each warp takes 64 rows by 32 tokens; 64 (and two blocks a
+// multiprocessor) for the others. Timed (tensmath-cuda's time_tensor_core_tiles, 8 shapes of Llama-3.1-8B, Phi-4-mini
+// and gemma-4-E2B at 512, 1,024 and 2,048 tokens, RTX 5060 Ti), the wide kernel's time with 128 rows against 64: Q5_K
+// 0.886, Q4_K 0.967, Q8_0 1.004, IQ4_NL and Q3_K 1.04, Q5_0, Q6_K, Q2_K and IQ4_XS 1.05 to 1.07, Q4_0 1.08, MXFP4 1.14.
+// fast.rs's wide_rows must say the same.
+#define WIDE_ROWS_q4_k 128
+#define WIDE_ROWS_q5_k 128
+#define WIDE_ROWS_q4_0 64
+#define WIDE_ROWS_q5_0 64
+#define WIDE_ROWS_q8_0 64
+#define WIDE_ROWS_q6_k 64
+#define WIDE_ROWS_q3_k 64
+#define WIDE_ROWS_iq4_xs 64
+#define WIDE_ROWS_iq4_nl 64
+#define WIDE_ROWS_q2_k 64
+#define WIDE_ROWS_iq2_xxs 64
+#define WIDE_ROWS_iq2_xs 64
+#define WIDE_ROWS_iq2_s 64
+#define WIDE_ROWS_iq3_xxs 64
+#define WIDE_ROWS_iq3_s 64
+#define WIDE_ROWS_iq1_s 64
+#define WIDE_ROWS_iq1_m 64
+#define WIDE_ROWS_tq1_0 64
+#define WIDE_ROWS_tq2_0 64
+#define WIDE_ROWS_mxfp4 64
+#define WIDE_ROWS(FORMAT) WIDE_ROWS_##FORMAT
 #define CHUNK 128
 #define STRIDE (CHUNK + 16)
 // The most words of weights a thread reads for one chunk (Q5_K: 4 of header, 8 of codes, 8 of fifth bits).
@@ -260,19 +287,21 @@ static __device__ __forceinline__ void words_wide(const u8* p, u32* out) {
     for (u32 k = 0; k < N; k++) out[k] = half ? ((u[k] >> 16) | (u[k + 1] << 16)) : u[k];
 }
 
-// The weight side of a chunk, the same whatever the tile's tokens.
-struct Tiles {
+// The weight side of a chunk, the same whatever the tile's tokens, for M rows (TILE_M, or 128 for the wide kernel).
+template <u32 M>
+struct TilesM {
     // The chunk's weights (signed values, or a K format's codes).
-    signed char wt[TILE_M][STRIDE];
+    signed char wt[M][STRIDE];
     // Per weight row: Q4_0, Q5_0, Q8_0 the scales of the chunk's 4 blocks; Q4_K, Q5_K d and dmin; Q6_K d.
-    float wd[TILE_M][4];
+    float wd[M][4];
     // Q4_K, Q5_K: the block's 8 sub-block scales and minimums (each half writes its 4). Q6_K: the half's 8
     // sub-block scales (int8).
-    u8 sc[TILE_M][8];
+    u8 sc[M][8];
     // Q4_K, Q5_K: the block's 8 minimums. Q2_K: the block's 16 minimums, each half writing its 8 (the product with the
     // activations' sums is taken once a block, at its end).
-    u8 mw[TILE_M][16];
+    u8 mw[M][16];
 };
+using Tiles = TilesM<TILE_M>;
 
 // The token side, TN tokens (64 or 128: the kernels' two widths).
 template <u32 TN>
@@ -310,7 +339,7 @@ static __device__ __forceinline__ void fetch_q8_0(const u8* row, u32 c, u32 p, u
     const u8* b = row + 136ull * c + 68 * p;
     FETCH_LEGACY(68, 34)
 }
-static __device__ __forceinline__ void store_q8_0(Tiles& t, u32 r, u32 c, u32 p, const u32* v) {
+template <u32 M> static __device__ __forceinline__ void store_q8_0(TilesM<M>& t, u32 r, u32 c, u32 p, const u32* v) {
     // Block 2 p: scale in bytes 0..2, values in 2..34; block 2 p + 1: scale in 34..36, values in 36..68.
     uint4 a0, a1, b0, b1;
     u32 q[8];
@@ -334,7 +363,7 @@ static __device__ __forceinline__ void fetch_q4_0(const u8* row, u32 c, u32 p, u
     const u8* b = row + 72ull * c + 36 * p;
     FETCH_LEGACY(36, 18)
 }
-static __device__ __forceinline__ void store_q4_0(Tiles& t, u32 r, u32 c, u32 p, const u32* v) {
+template <u32 M> static __device__ __forceinline__ void store_q4_0(TilesM<M>& t, u32 r, u32 c, u32 p, const u32* v) {
     // Block 2 p: scale in bytes 0..2, codes in 2..18; block 2 p + 1: scale in 18..20, codes in 20..36.
     u32 q0[4], q1[4];
 #pragma unroll
@@ -387,7 +416,7 @@ static __device__ __forceinline__ void fetch_mxfp4(const u8* row, u32 c, u32 p, 
 #pragma unroll
     for (u32 k = 0; k < 9; k++) v[k] = __funnelshift_r(raw[k], raw[k + 1], shift);
 }
-static __device__ __forceinline__ void store_mxfp4(Tiles& t, u32 r, u32 c, u32 p, const u32* v) {
+template <u32 M> static __device__ __forceinline__ void store_mxfp4(TilesM<M>& t, u32 r, u32 c, u32 p, const u32* v) {
     // Block 2 p: scale in byte 0, codes in 1..17; block 2 p + 1: scale in byte 17, codes in 18..34.
     u32 q0[4], q1[4];
 #pragma unroll
@@ -415,7 +444,7 @@ static __device__ __forceinline__ void fetch_q5_0(const u8* row, u32 c, u32 p, u
     const u8* b = row + 88ull * c + 44 * p;
     FETCH_LEGACY(44, 22)
 }
-static __device__ __forceinline__ void store_q5_0_block(Tiles& t, u32 r, u32 at, u32 qh, const u32* q) {
+template <u32 M> static __device__ __forceinline__ void store_q5_0_block(TilesM<M>& t, u32 r, u32 at, u32 qh, const u32* q) {
     const u32 o = 0x70707070u;
     u32 lo[4], hi[4];
 #pragma unroll
@@ -426,7 +455,7 @@ static __device__ __forceinline__ void store_q5_0_block(Tiles& t, u32 r, u32 at,
     *(uint4*)&t.wt[r][at] = make_uint4(lo[0], lo[1], lo[2], lo[3]);
     *(uint4*)&t.wt[r][at + 16] = make_uint4(hi[0], hi[1], hi[2], hi[3]);
 }
-static __device__ __forceinline__ void store_q5_0(Tiles& t, u32 r, u32 c, u32 p, const u32* v) {
+template <u32 M> static __device__ __forceinline__ void store_q5_0(TilesM<M>& t, u32 r, u32 c, u32 p, const u32* v) {
     // Block 2 p: scale 0..2, fifth bits 2..6, codes 6..22; block 2 p + 1: scale 22..24, bits 24..28, codes 28..44.
     u32 q0[4], q1[4];
 #pragma unroll
@@ -459,7 +488,7 @@ static __device__ __forceinline__ void store_q5_0(Tiles& t, u32 r, u32 c, u32 p,
             v[18] = h1.z, v[19] = h1.w;                                                                       \
         }                                                                                                     \
     }                                                                                                         \
-    static __device__ __forceinline__ void store_##FORMAT(Tiles& t, u32 r, u32 c, u32 p, const u32* v) {     \
+    template <u32 M> static __device__ __forceinline__ void store_##FORMAT(TilesM<M>& t, u32 r, u32 c, u32 p, const u32* v) {     \
         u32 j = 2 * (c % 2) + p;                                                                              \
         u32 lo[8], hi[8];                                                                                     \
         _Pragma("unroll") for (u32 k = 0; k < 8; k++) {                                                       \
@@ -499,7 +528,7 @@ static __device__ __forceinline__ void fetch_q6_k(const u8* row, u32 c, u32 p, u
     words_wide<2>(b + 192 + 8 * h, v + 16);
     v[18] = le16(b + 208);
 }
-static __device__ __forceinline__ void store_q6_k(Tiles& t, u32 r, u32 c, u32 p, const u32* v) {
+template <u32 M> static __device__ __forceinline__ void store_q6_k(TilesM<M>& t, u32 r, u32 c, u32 p, const u32* v) {
     const u32 o = 0x60606060u;
     u32 lo[8], hi[8];
 #pragma unroll
@@ -531,7 +560,7 @@ static __device__ __forceinline__ void fetch_q3_k(const u8* row, u32 c, u32 p, u
     words_wide<3>(b + 96, v + 16);
     v[19] = le16(b + 108);
 }
-static __device__ __forceinline__ void store_q3_k(Tiles& t, u32 r, u32 c, u32 p, const u32* v) {
+template <u32 M> static __device__ __forceinline__ void store_q3_k(TilesM<M>& t, u32 r, u32 c, u32 p, const u32* v) {
     const u32 o = 0x7C7C7C7Cu;
     u32 h = c % 2;
 #pragma unroll
@@ -560,7 +589,7 @@ static __device__ __forceinline__ void fetch_iq4_nl(const u8* row, u32 c, u32 p,
     const u8* b = row + 72ull * c + 36 * p;
     FETCH_LEGACY(36, 18)
 }
-static __device__ __forceinline__ void store_iq4_nl(Tiles& t, u32 r, u32 c, u32 p, const u32* v) {
+template <u32 M> static __device__ __forceinline__ void store_iq4_nl(TilesM<M>& t, u32 r, u32 c, u32 p, const u32* v) {
     u32 q0[4], q1[4];
 #pragma unroll
     for (u32 k = 0; k < 4; k++) {
@@ -589,7 +618,7 @@ static __device__ __forceinline__ void fetch_iq4_xs(const u8* row, u32 c, u32 p,
     words_wide<8>(b + 8 + 64 * (c % 2) + 32 * p, v);
     words_wide<2>(b, v + 8);
 }
-static __device__ __forceinline__ void store_iq4_xs(Tiles& t, u32 r, u32 c, u32 p, const u32* v) {
+template <u32 M> static __device__ __forceinline__ void store_iq4_xs(TilesM<M>& t, u32 r, u32 c, u32 p, const u32* v) {
     const u32 m = 0x0F0F0F0Fu;
 #pragma unroll
     for (u32 e = 0; e < 2; e++) {
@@ -618,7 +647,7 @@ static __device__ __forceinline__ void fetch_q2_k(const u8* row, u32 c, u32 p, u
     words_wide<2>(b + 8 * h, v + 8);
     v[10] = le16(b + 80) | (le16(b + 82) << 16);
 }
-static __device__ __forceinline__ void store_q2_k(Tiles& t, u32 r, u32 c, u32 p, const u32* v) {
+template <u32 M> static __device__ __forceinline__ void store_q2_k(TilesM<M>& t, u32 r, u32 c, u32 p, const u32* v) {
 #pragma unroll
     for (u32 e = 0; e < 2; e++) {
         u32 g = 2 * p + e, w[8];
@@ -647,7 +676,7 @@ static __device__ __forceinline__ void store_q2_k(Tiles& t, u32 r, u32 c, u32 p,
         u64 at = (u64)(row + (u64)(BYTES) * (c / 2));                                                 \
         v[0] = (u32)at, v[1] = (u32)(at >> 32);                                                       \
     }                                                                                                 \
-    static __device__ __forceinline__ void store_##FORMAT(Tiles& t, u32 r, u32 c, u32 p, const u32* v) { \
+    template <u32 M> static __device__ __forceinline__ void store_##FORMAT(TilesM<M>& t, u32 r, u32 c, u32 p, const u32* v) { \
         const u8* b = (const u8*)(((u64)v[1] << 32) | v[0]);                                         \
         _Pragma("unroll") for (u32 e = 0; e < 2; e++) {                                               \
             u32 g = 2 * p + e, w[8];                                                                  \
@@ -678,7 +707,7 @@ static __device__ __forceinline__ void fetch_iq3_s(const u8* row, u32 c, u32 p, 
     v[7] = b[106 + ib0 / 2];
     v[8] = ld16(b);
 }
-static __device__ __forceinline__ void store_iq3_s(Tiles& t, u32 r, u32 c, u32 p, const u32* v) {
+template <u32 M> static __device__ __forceinline__ void store_iq3_s(TilesM<M>& t, u32 r, u32 c, u32 p, const u32* v) {
 #pragma unroll
     for (u32 e = 0; e < 2; e++) {
         u32 g = 2 * p + e, w[8];
@@ -715,7 +744,7 @@ static __device__ __forceinline__ void fetch_iq2_xxs(const u8* row, u32 c, u32 p
     LOAD_WORDS(v, b + 2 + 8 * (4 * (c % 2) + 2 * p), 4);
     v[4] = ld16(b);
 }
-static __device__ __forceinline__ void store_iq2_xxs(Tiles& t, u32 r, u32 c, u32 p, const u32* v) {
+template <u32 M> static __device__ __forceinline__ void store_iq2_xxs(TilesM<M>& t, u32 r, u32 c, u32 p, const u32* v) {
 #pragma unroll
     for (u32 e = 0; e < 2; e++) {
         u32 g = 2 * p + e, w[8], a0 = v[2 * e], a1 = v[2 * e + 1];
@@ -744,7 +773,7 @@ static __device__ __forceinline__ void fetch_iq2_xs(const u8* row, u32 c, u32 p,
     v[4] = ld16(b + 66 + ib0);
     v[5] = ld16(b);
 }
-static __device__ __forceinline__ void store_iq2_xs(Tiles& t, u32 r, u32 c, u32 p, const u32* v) {
+template <u32 M> static __device__ __forceinline__ void store_iq2_xs(TilesM<M>& t, u32 r, u32 c, u32 p, const u32* v) {
 #pragma unroll
     for (u32 e = 0; e < 2; e++) {
         u32 g = 2 * p + e, w[8], scales = (v[4] >> (8 * e)) & 255u;
@@ -775,7 +804,7 @@ static __device__ __forceinline__ void fetch_iq2_s(const u8* row, u32 c, u32 p, 
     v[5] = ld16(b + 74 + ib0);
     v[6] = ld16(b);
 }
-static __device__ __forceinline__ void store_iq2_s(Tiles& t, u32 r, u32 c, u32 p, const u32* v) {
+template <u32 M> static __device__ __forceinline__ void store_iq2_s(TilesM<M>& t, u32 r, u32 c, u32 p, const u32* v) {
 #pragma unroll
     for (u32 e = 0; e < 2; e++) {
         u32 g = 2 * p + e, w[8], qh = (v[4] >> (8 * e)) & 255u, scales = (v[5] >> (8 * e)) & 255u;
@@ -803,7 +832,7 @@ static __device__ __forceinline__ void fetch_iq3_xxs(const u8* row, u32 c, u32 p
     LOAD_WORDS(v + 4, b + 66 + 4 * ib0, 2);
     v[6] = ld16(b);
 }
-static __device__ __forceinline__ void store_iq3_xxs(Tiles& t, u32 r, u32 c, u32 p, const u32* v) {
+template <u32 M> static __device__ __forceinline__ void store_iq3_xxs(TilesM<M>& t, u32 r, u32 c, u32 p, const u32* v) {
 #pragma unroll
     for (u32 e = 0; e < 2; e++) {
         u32 g = 2 * p + e, w[8], a = v[4 + e];
@@ -827,7 +856,7 @@ DEFINE_IQ_TILES(iq1_m, 56)
 DEFINE_IQ_TILES(tq1_0, 54)
 DEFINE_IQ_TILES(tq2_0, 66)
 
-static __device__ __forceinline__ void store_zero_row(Tiles& t, u32 r, u32 p) {
+template <u32 M> static __device__ __forceinline__ void store_zero_row(TilesM<M>& t, u32 r, u32 p) {
 #pragma unroll
     for (u32 k = 0; k < 4; k++) *(uint4*)&t.wt[r][64 * p + 16 * k] = make_uint4(0, 0, 0, 0);
     t.wd[r][2 * p] = 0.0f;
@@ -993,18 +1022,18 @@ static __device__ __forceinline__ void mma_k16_u8s8(int* d, u32 a0, u32 a1, u32 
 #define DEFINE_MMA_BIASED(FORMAT, KIND, BIASED)                                                               \
     /* The product of rows first_row + row0 .. of the weights with packed tokens token0 .., the block's tile */ \
     /* (token0, row0 from blockIdx.x, y); each result goes to out(r, t, value). */                            \
-    template <u32 TN, typename Out>                                                                           \
+    template <u32 TN, u32 TM, typename Out>                                                                   \
     static __device__ __forceinline__ void mma_##FORMAT(const u8* w, u64 first_row, u64 row_bytes,            \
                                                         const signed char* qs, const float* dq, u32 cols,     \
                                                         u32 n, u32 rows, Out out) {                           \
-        __shared__ __align__(16) Tiles t;                                                                     \
+        __shared__ __align__(16) TilesM<TM> t;                                                                \
         __shared__ __align__(16) XTiles<TN> tx;                                                               \
         u32 lane = threadIdx.x % 32, warp = threadIdx.x / 32, gid = lane / 4, tig = lane % 4;                 \
-        u32 row0 = blockIdx.y * TILE_M, token0 = blockIdx.x * TN;                                         \
+        u32 row0 = blockIdx.y * TM, token0 = blockIdx.x * TN;                                                 \
         /* This thread's part of the weights: row fr, part fp. */                                             \
         u32 fr = threadIdx.x / 2, fp = threadIdx.x % 2;                                                       \
-        /* The first 2 TILE_M threads read the weights, two to a row. */                                      \
-        bool fetcher = threadIdx.x < 2 * TILE_M;                                                              \
+        /* The first 2 TM threads read the weights, two to a row (all of them for TM 128: 256 threads). */     \
+        bool fetcher = threadIdx.x < 2 * TM;                                                                  \
         bool row_in = fetcher && row0 + fr < rows;                                                            \
         const u8* wrow = w + (first_row + row0 + (row_in ? fr : 0)) * row_bytes;                              \
         u32 v[WORDS];                                                                                         \
@@ -1015,19 +1044,21 @@ static __device__ __forceinline__ void mma_k16_u8s8(int* d, u32 a0, u32 a1, u32 
         auto nb_of = [&](u32 c) { return min(4u, (cols - CHUNK * c) / 32); };                                 \
         if (row_in) fetch_##FORMAT(wrow, 0, fp, nb_of(0), v);                                                 \
         fetch_x<TN>(x, qs, dq, cols, n, token0, 0, nb_of(0), (KIND) != 0);                                        \
-        /* The warp's 32 rows rb .. and 32 tokens tb ..; its accumulators per (row tile, token tile). */      \
-        u32 rb = 32 * (warp / (TN / 32)), tb = 32 * (warp % (TN / 32));                               \
-        float acc[2][4][4];                                                                                   \
-        int sums[2][4][4];                                                                                    \
-        _Pragma("unroll") for (u32 i = 0; i < 2; i++) _Pragma("unroll") for (u32 j = 0; j < 4; j++)           \
+        /* The warp's 16 MI rows rb .. and 32 tokens tb ..; its accumulators per (row tile, token tile).      \
+           TN / 32 warps across the tokens, the rest down the rows: MI 2 for TM 64, 4 for TM 128. */          \
+        constexpr u32 WARPS = TN == 64 ? 4 : 8, MI = TM / (WARPS / (TN / 32)) / 16;                         \
+        u32 rb = 16 * MI * (warp / (TN / 32)), tb = 32 * (warp % (TN / 32));                                  \
+        float acc[MI][4][4];                                                                                  \
+        int sums[MI][4][4];                                                                                   \
+        _Pragma("unroll") for (u32 i = 0; i < MI; i++) _Pragma("unroll") for (u32 j = 0; j < 4; j++)          \
             _Pragma("unroll") for (u32 e = 0; e < 4; e++) acc[i][j][e] = 0.0f, sums[i][j][e] = 0;     \
         /* ldmatrix addresses: thread lane gives row lane % 8 of matrix lane / 8. */                          \
         u32 mat = lane / 8, mrow = lane % 8;                                                                  \
-        u32 a_at[2], b_at[2];                                                                                 \
-        _Pragma("unroll") for (u32 i = 0; i < 2; i++) {                                                       \
+        u32 a_at[MI], b_at[2];                                                                                \
+        _Pragma("unroll") for (u32 i = 0; i < MI; i++)                                                        \
             a_at[i] = shared_address(&t.wt[rb + 16 * i + mrow + 8 * (mat % 2)][16 * (mat / 2)]);              \
+        _Pragma("unroll") for (u32 i = 0; i < 2; i++)                                                         \
             b_at[i] = shared_address(&tx.xt[tb + 16 * i + 8 * (mat / 2) + mrow][16 * (mat % 2)]);              \
-        }                                                                                                     \
         for (u32 c = 0; c < chunks; c++) {                                                                    \
             u32 nb = nb_of(c);                                                                                \
             if (row_in) {                                                                                     \
@@ -1044,12 +1075,11 @@ static __device__ __forceinline__ void mma_k16_u8s8(int* d, u32 a0, u32 a1, u32 
             _Pragma("unroll") for (u32 kk = 0; kk < 4; kk++) {                                                \
                 /* A block past the row's end adds nothing, not even a zero (which would turn a -0 into +0). */ \
                 if (kk >= nb) break;                                                                          \
-                u32 a[2][4], b[4][2];                                                                         \
-                ldsm4(a_at[0] + 32 * kk, a[0]);                                                               \
-                ldsm4(a_at[1] + 32 * kk, a[1]);                                                               \
+                u32 a[MI][4], b[4][2];                                                                        \
+                _Pragma("unroll") for (u32 i = 0; i < MI; i++) ldsm4(a_at[i] + 32 * kk, a[i]);               \
                 ldsm4(b_at[0] + 32 * kk, &b[0][0]);                                                           \
                 ldsm4(b_at[1] + 32 * kk, &b[2][0]);                                                           \
-                _Pragma("unroll") for (u32 i = 0; i < 2; i++) {                                               \
+                _Pragma("unroll") for (u32 i = 0; i < MI; i++) {                                              \
                     u32 r0 = rb + 16 * i + gid, r1 = r0 + 8;                                                  \
                     if ((KIND) == 0) {                                                                        \
                         float w0 = t.wd[r0][kk], w1 = t.wd[r1][kk];                                           \
@@ -1104,7 +1134,7 @@ static __device__ __forceinline__ void mma_k16_u8s8(int* d, u32 a0, u32 a1, u32 
             }                                                                                                 \
             if ((KIND) != 0 && c % 2 == 1) {                                                                  \
                 /* The end of a block of 256: its float step, in block order. */                              \
-                _Pragma("unroll") for (u32 i = 0; i < 2; i++) {                                               \
+                _Pragma("unroll") for (u32 i = 0; i < MI; i++) {                                              \
                     u32 r0 = rb + 16 * i + gid, r1 = r0 + 8;                                                  \
                     float d0 = t.wd[r0][0], d1 = t.wd[r1][0];                                                 \
                     if ((KIND) == 3) {                                                                        \
@@ -1165,7 +1195,7 @@ static __device__ __forceinline__ void mma_k16_u8s8(int* d, u32 a0, u32 a1, u32 
             }                                                                                                 \
             __syncthreads();                                                                                  \
         }                                                                                                     \
-        _Pragma("unroll") for (u32 i = 0; i < 2; i++) _Pragma("unroll") for (u32 j = 0; j < 4; j++)           \
+        _Pragma("unroll") for (u32 i = 0; i < MI; i++) _Pragma("unroll") for (u32 j = 0; j < 4; j++)          \
             _Pragma("unroll") for (u32 e = 0; e < 4; e++) {                                                   \
             u32 r = row0 + rb + 16 * i + gid + (e >= 2 ? 8 : 0), tok = token0 + tb + 8 * j + 2 * tig + e % 2; \
             if (r < rows && tok < n) out(r, tok, acc[i][j][e]);                                               \
@@ -1176,17 +1206,18 @@ static __device__ __forceinline__ void mma_k16_u8s8(int* d, u32 a0, u32 a1, u32 
                             const float* dq, float* y, u32 cols, u32 n, u32 rows, u64 first_output,           \
                             u64 row_step, u64 token_step, const float* bias, u32 affine, u32 has_bias,        \
                             float scale) {                                                                    \
-        mma_##FORMAT<64>(w, first_row, row_bytes, qs, dq, cols, n, rows, [&](u32 r, u32 tok, float v) {       \
+        mma_##FORMAT<64, 64>(w, first_row, row_bytes, qs, dq, cols, n, rows, [&](u32 r, u32 tok, float v) {   \
             if (affine) v = v * scale + (has_bias ? bias[r] : 0.0f);                                          \
             y[first_output + (u64)r * row_step + (u64)tok * token_step] = v;                                  \
         });                                                                                                   \
     }                                                                                                         \
-    extern "C" __global__ void __launch_bounds__(256, 2)                                                      \
+    extern "C" __global__ void __launch_bounds__(256, WIDE_ROWS(FORMAT) == 128 ? 1 : 2)                      \
         linear_mma_wide_##FORMAT(const u8* w, u64 first_row, u64 row_bytes, const signed char* qs,            \
                                  const float* dq, float* y, u32 cols, u32 n, u32 rows, u64 first_output,      \
                                  u64 row_step, u64 token_step, const float* bias, u32 affine, u32 has_bias,   \
                                  float scale) {                                                               \
-        mma_##FORMAT<128>(w, first_row, row_bytes, qs, dq, cols, n, rows, [&](u32 r, u32 tok, float v) {      \
+        mma_##FORMAT<128, WIDE_ROWS(FORMAT)>(w, first_row, row_bytes, qs, dq, cols, n, rows,                 \
+                                             [&](u32 r, u32 tok, float v) {                                     \
             if (affine) v = v * scale + (has_bias ? bias[r] : 0.0f);                                          \
             y[first_output + (u64)r * row_step + (u64)tok * token_step] = v;                                  \
         });                                                                                                   \
@@ -1199,7 +1230,7 @@ static __device__ __forceinline__ void mma_k16_u8s8(int* d, u32 a0, u32 a1, u32 
         if (blockIdx.x * 64 >= m) return;                                                                     \
         float s = has_scales ? scales[e] : 1.0f;                                                              \
         u32 blocks = cols / ((KIND) == 0 ? 32 : 256);                                                         \
-        mma_##FORMAT<64>(w, (u64)e * expert_rows + row_offset, row_bytes, qs + (u64)first * cols,             \
+        mma_##FORMAT<64, 64>(w, (u64)e * expert_rows + row_offset, row_bytes, qs + (u64)first * cols,         \
                          dq + (u64)first * blocks, cols, m, rows, [&](u32 r, u32 tok, float v) {               \
                              y[(u64)(first + tok) * ld + r] = affine ? v * s + 0.0f : v;                       \
                          });                                                                                  \

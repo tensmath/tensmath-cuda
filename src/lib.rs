@@ -3511,8 +3511,12 @@ pub(crate) mod tests {
                         best * 1e6
                     };
                     let (wide, narrow) = (time(1), time(2));
-                    let picked_wide =
-                        fast::wide_tiles(n, rows, gpu.device.info().multiprocessors.unwrap_or(1) as usize);
+                    let picked_wide = fast::wide_tiles(
+                        n,
+                        rows,
+                        fast::wide_rows(dtype),
+                        gpu.device.info().multiprocessors.unwrap_or(1) as usize,
+                    );
                     let picked = if picked_wide { wide } else { narrow };
                     let best = wide.min(narrow);
                     let mark = if picked > best * 1.02 {
@@ -3679,7 +3683,8 @@ pub(crate) mod tests {
                 let w = GpuWeights::upload(&gpu, dtype, &bytes, row_bytes, cols).unwrap().unwrap();
                 // 9 and 15: the fewest tokens the tensor cores take (TILES_FROM_TOKENS), and the most below
                 // FAST_TOKENS, in a tile of 64 mostly empty.
-                for n in [9usize, 15, 16, 70, 129] {
+                // 300: the wide kernel's tiles of 128 rows and 128 tokens, whole and partial, both ways.
+                for n in [9usize, 15, 16, 70, 129, 300] {
                     let Some(packing) = Gpu::products_fast_cover(&[(&w, 0, rows)], n) else {
                         eprintln!("skipped, no tensor-core kernels on this GPU");
                         return;
@@ -3694,9 +3699,6 @@ pub(crate) mod tests {
                     // Rows 5 .. 5 + 140 of the matrix, as a part that starts inside it.
                     let (first, take) = (5, 140);
                     let mut y = gpu.scratch.take(4 * take * n).unwrap();
-                    gpu.products_fast(&[(&w, first, take)], &packed, y.buffer_mut()).unwrap();
-                    let mut got = vec![0.0f32; take * n];
-                    gpu.device.download(y.buffer(), 0, f32_bytes_mut(&mut got)).unwrap();
                     let cpu_packed = tensmath::packing::PackedRows::pack(&x, n, cols, packing);
                     let mut want = vec![0.0f32; take * n];
                     tensmath::packed::products(
@@ -3706,13 +3708,23 @@ pub(crate) mod tests {
                         &cpu_packed,
                         &mut want,
                     );
-                    let differ = got.iter().zip(&want).filter(|(g, w)| g.to_bits() != w.to_bits()).count();
-                    assert_eq!(
-                        differ,
-                        0,
-                        "{dtype:?}, {cols} columns, {n} tokens: {differ} of {} outputs differ from the CPU's",
-                        want.len()
-                    );
+                    // The kernel `wide_tiles` picks, and from 128 tokens the wide one, which it may not pick for these
+                    // few rows (FORCE_TILES 1).
+                    for force in if n >= 128 { &[0u8, 1][..] } else { &[0u8][..] } {
+                        fast::FORCE_TILES.store(*force, std::sync::atomic::Ordering::Relaxed);
+                        gpu.products_fast(&[(&w, first, take)], &packed, y.buffer_mut()).unwrap();
+                        fast::FORCE_TILES.store(0, std::sync::atomic::Ordering::Relaxed);
+                        let mut got = vec![0.0f32; take * n];
+                        gpu.device.download(y.buffer(), 0, f32_bytes_mut(&mut got)).unwrap();
+                        let differ = got.iter().zip(&want).filter(|(g, w)| g.to_bits() != w.to_bits()).count();
+                        assert_eq!(
+                            differ,
+                            0,
+                            "{dtype:?}, {cols} columns, {n} tokens (forced {force}): {differ} of {} outputs differ from \
+                             the CPU's",
+                            want.len()
+                        );
+                    }
                 }
             }
         }

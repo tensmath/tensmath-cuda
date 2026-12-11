@@ -42,6 +42,14 @@
 /// 123.1 -> 119.0 ms, Qwen3-0.6B Q8_0 9.47 -> 8.60 ms; gemma-4-26B-A4B's experts 53.7 -> 68.7 ms wide.
 const MMA_WIDE_FROM: usize = 128;
 
+/// The weight rows of a block of `linear_mma_wide_<format>`: mma.cu's WIDE_ROWS_<format> (where the timings are).
+pub(crate) fn wide_rows(dtype: DTypeId) -> usize {
+    match dtype {
+        DTypeId::GgmlQ4K | DTypeId::GgmlQ5K => 128,
+        _ => 64,
+    }
+}
+
 /// Whether a product of `n` tokens by `rows` rows takes `linear_mma_wide_<format>` (blocks of 128 tokens by 64 rows)
 /// rather than `linear_mma_<format>` (64 tokens): from MMA_WIDE_FROM tokens on, unless the narrow blocks leave the
 /// busiest multiprocessor less to do. A launch lasts as long as its busiest multiprocessor, which holds
@@ -56,16 +64,24 @@ const MMA_WIDE_FROM: usize = 128;
 /// over twice or four times the multiprocessors) did worse: 0.35%, 30 cases, the worst 42%. Splitting a launch (the
 /// whole 128-token blocks, then the rest in 64-token blocks) was 2 to 4% slower on models: two launches do not
 /// overlap their last waves.
-pub(crate) fn wide_tiles(n: usize, rows: usize, multiprocessors: usize) -> bool {
+pub(crate) fn wide_tiles(n: usize, rows: usize, wide_rows: usize, multiprocessors: usize) -> bool {
     #[cfg(test)]
     match FORCE_TILES.load(std::sync::atomic::Ordering::Relaxed) {
         1 => return n >= MMA_WIDE_FROM,
         2 => return false,
         _ => {}
     }
-    let busiest = |tokens: usize| (n.div_ceil(tokens) * rows.div_ceil(64)).div_ceil(multiprocessors.max(1)) * tokens;
-    // In hundredths: a narrow block's token is counted as 1.15 of a wide one's.
-    n >= MMA_WIDE_FROM && 100 * busiest(128) <= 115 * busiest(64)
+    // The busiest multiprocessor's work in (64 rows by 1 token) units: a wide block is 128 rows by 128 tokens.
+    let sms = multiprocessors.max(1);
+    let wide = (n.div_ceil(128) * rows.div_ceil(wide_rows)).div_ceil(sms) * 128 * (wide_rows / 64);
+    let narrow = (n.div_ceil(64) * rows.div_ceil(64)).div_ceil(sms) * 64;
+    // In hundredths: a narrow block's token counted as 1.25 of a wide one's where the wide blocks are 128 rows
+    // (Q4_K, Q5_K), 1.10 where they are 64. Refitted 2026-12-11 (time_tensor_core_tiles, 16 shapes of Llama-3.1-8B,
+    // Spark-X2.5, Phi-4-mini and gemma-4-E2B by 13 lengths from 128 to 2,048 tokens, 7 formats, 1,456 cases): the
+    // rule's total over the faster choice's 1.00% -> 0.35% for Q4_K and Q5_K, 0.48% -> 0.36% for the others, with 1.15
+    // for both; always wide 1.06% and 1.20% over, always narrow 14.5% and 6.9%.
+    let pct = if wide_rows == 128 { 125 } else { 110 };
+    n >= MMA_WIDE_FROM && 100 * wide <= pct * narrow
 }
 
 /// For the timing test: 0 lets [`wide_tiles`] choose, 1 takes the wide kernel from MMA_WIDE_FROM tokens on, 2 never.
@@ -440,9 +456,11 @@ impl Gpu {
         let as_u32 = |v: usize| u32::try_from(v).map_err(|_| unsupported("too large for a launch".into()));
         let n = packed.n;
         // (kernel, tokens a block, threads a block)
-        let (kernel, tile, threads) = match (&weights.kernels.mma_wide, &weights.kernels.mma) {
-            (Some(wide), _) if wide_tiles(n, rows, self.multiprocessors) => (wide, 128, 256),
-            (_, Some(narrow)) => (narrow, 64, 128),
+        let (kernel, tile, tile_rows, threads) = match (&weights.kernels.mma_wide, &weights.kernels.mma) {
+            (Some(wide), _) if wide_tiles(n, rows, wide_rows(weights.dtype), self.multiprocessors) => {
+                (wide, 128, wide_rows(weights.dtype), 256)
+            }
+            (_, Some(narrow)) => (narrow, 64, 64, 128),
             _ => return Err(unsupported("no tensor-core kernel for these weights".into())),
         };
         let [first_output, row_step, token_step, bias, affine, has_bias, scale] =
@@ -466,7 +484,7 @@ impl Gpu {
             scale,
         ];
         // Tokens first: the blocks of a row tile run together and share its weights (mma.cu).
-        let grid = [as_u32(n.div_ceil(tile))?, as_u32(rows.div_ceil(64))?, 1];
+        let grid = [as_u32(n.div_ceil(tile))?, as_u32(rows.div_ceil(tile_rows))?, 1];
         // SAFETY: linear_mma_<format>(const u8* w, u64 first_row, u64 row_bytes, const signed char* qs, const
         // float* dq, float* y, u32 cols, u32 n, u32 rows, u64 first_output, u64 row_step, u64 token_step, const
         // float* bias, u32 affine, u32 has_bias, float scale), grid (ceil(n / tile), ceil(rows / 64)) of
