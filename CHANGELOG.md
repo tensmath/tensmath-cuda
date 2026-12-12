@@ -1,5 +1,24 @@
 # Changes
 
+## 0.2.7
+
+- 4-bit products for MXFP4 weights on compute capability 12.x beside NVFP4's: `Gpu::pack_fp4` packs activations
+  for either format (MXFP4: an E8M0 exponent per 32 values, the exponent's rounding decided exactly, E2M1 values) and
+  `Gpu::product_fp4_laid` multiplies them on the block-scaled instruction's MXFP4 kind; MXFP4 rows may be any multiple
+  of 64 values (gpt-oss's are 2,880), read as aligned words around their 17-byte blocks. 111 to 122 TOPS on an RTX
+  5060 Ti against 62 to 66 for the 8-bit products.
+- The experts of a mixture on the 4-bit products: `Gpu::products_moe_fp4`, every expert's run in one launch, as
+  `Gpu::products_moe_fast` for the 8-bit products. gpt-oss-20b (MXFP4 experts) reads prompts at 6,256 tokens a second
+  against 4,842 with 8-bit activations.
+- Packed 4-bit rows keep each row's scale bytes padded to a multiple of 8 (`PackedFp4`), so that rows whose scale
+  bytes are not a multiple of 8 are copied whole words at a time.
+- NVFP4's fast products for one to fifteen tokens read four lanes to a block (a sub-block of 16 each), eight blocks
+  of 288 contiguous bytes a warp step, and ask for the next block before decoding this one: Llama-3.1-8B NVFP4
+  generates 80.2 tokens a second where it generated 67.0.
+- NVFP4's exact products for one token take `linear_quad_nvfp4` (four of the 32 running sums a thread, one code word
+  and the scale word per group of 32): the same bits, 2 to 3 times the read rate of `linear_one_nvfp4` (up to 299
+  GB/s on an RTX 5060 Ti); Llama-3.1-8B NVFP4 generates 49.3 tokens a second in the exact mode where it generated 24.2.
+
 ## 0.2.6
 
 - 4-bit products for NVFP4 weights on GPUs of compute capability 12.x (RTX 50 series), a precision of its own beside

@@ -269,6 +269,8 @@ const OCTO_FROM_ROWS: usize = 2048;
 /// was rejected: the crossings range from under 512 rows to about 2560. The sweep's full tables are kept with the
 /// project's measurements.
 ///
+/// NVFP4's quad kernel (2026-12-12) was faster at every size, as IQ4_XS's.
+///
 /// Until 2026-11-19 Q4_K and Q5_K took `linear_quad` at every size. For a mixture's experts the rows are those of all
 /// the chosen experts together (gpt-oss's MXFP4 experts: 11,520 and more).
 fn quad_from_rows(dtype: DTypeId) -> usize {

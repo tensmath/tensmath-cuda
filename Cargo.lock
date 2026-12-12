@@ -165,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "tensmath-cuda"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "half",
  "libloading",

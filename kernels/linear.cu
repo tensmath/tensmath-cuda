@@ -734,6 +734,7 @@ static __device__ __forceinline__ float weight_nvfp4(const u8* row, u32 i) {
     return mxfp4_value(code) * ue4m3_half(__ldcs(b + s));
 }
 #define BS_nvfp4 64
+#define NVFP4_AHEAD 4
 #define LANES_UNIT_nvfp4 128
 #define UNROLL_nvfp4 2
 #define UNROLL_ONE_nvfp4 4
@@ -2568,6 +2569,10 @@ static __device__ __forceinline__ u32 mxfp4_bytes(u32 q) {
 
 // MXFP4 x Q8_0 (MXFP4's packing is Q8_0): a lane per block, dw * da * (sum of w * a) with w the
 // code's KVALUES_FP4 value and dw e8m0_half(e).
+// DECISION (2026-12-12): kept. Four lanes to a block (each lane two aligned words and the exponent byte, the lanes'
+// integer sums added by two shuffles, eight blocks of 136 contiguous bytes a warp step; the change that took NVFP4's
+// generation from 67 to 80 tokens/s on Llama-3.1-8B) made gpt-oss-20b's generation slower, 140.2 -> 131.3 tokens/s,
+// two rounds each, one session.
 template <u32 TOK>
 static __device__ __forceinline__ void fast_mxfp4(FAST_ARGS) {
     FAST_ROW
@@ -2597,38 +2602,41 @@ static __device__ __forceinline__ void fast_mxfp4(FAST_ARGS) {
 }
 FAST_ENTRIES(mxfp4)
 
-// NVFP4 x Q8_0 (NVFP4's packing is Q8_0): a lane per block of 64 (36 bytes, nine words: the four UE4M3 scale bytes,
-// then eight bytes for each sub-block of 16, whose low nibbles are its values 0..8 and high nibbles 8..16). Each
-// sub-block s: dw * da * (sum of w * a), dw ue4m3_half(d[s]), w the code's KVALUES_FP4 value, da the scale of the
-// packed block of 32 that holds it (2 blk + s / 2).
+// NVFP4 x Q8_0 (NVFP4's packing is Q8_0): blocks of 64 (36 bytes, nine words: the four UE4M3 scale bytes, then eight
+// bytes for each sub-block of 16, whose low nibbles are its values 0..8 and high nibbles 8..16). Four lanes to a block,
+// lane s its sub-block s, so that a warp reads eight blocks, 288 bytes in a row, per step: each sub-block dw * da *
+// (sum of w * a), dw ue4m3_half(d[s]), w the code's KVALUES_FP4 value, da the scale of the packed block of 32 that
+// holds it (2 blk + s / 2). A lane asks for its next block's words before it decodes this one's.
+// DECISION (2026-12-12): a lane per block read the nine words of each block in nine loads 36 bytes apart across the
+// warp; Llama-3.1-8B NVFP4 generated 69 tokens/s, llama.cpp 78.
 template <u32 TOK>
 static __device__ __forceinline__ void fast_nvfp4(FAST_ARGS) {
     FAST_ROW
-    for (u32 blk = lane; blk < cols / 64; blk += 32) {
-        const u32* b = (const u32*)(row + 36ull * blk);
-        u32 scales = __ldcs(b);
-        int lo[8], hi[8];
-        float dw[4];
-#pragma unroll
-        for (u32 s = 0; s < 4; s++) {
-            u32 x0 = __ldcs(b + 1 + 2 * s), x1 = __ldcs(b + 2 + 2 * s);
-            lo[2 * s] = (int)mxfp4_bytes(x0 & 0x0F0F0F0Fu);
-            lo[2 * s + 1] = (int)mxfp4_bytes(x1 & 0x0F0F0F0Fu);
-            hi[2 * s] = (int)mxfp4_bytes((x0 >> 4) & 0x0F0F0F0Fu);
-            hi[2 * s + 1] = (int)mxfp4_bytes((x1 >> 4) & 0x0F0F0F0Fu);
-            dw[s] = ue4m3_half((scales >> (8 * s)) & 255u);
-        }
+    const u32 s = lane % 4, blocks = cols / 64;
+    u32 blk = lane / 4;
+    auto fetch = [&](u32 k, u32* v) {
+        const u32* b = (const u32*)(row + 36ull * k);
+        v[0] = __ldcs(b);
+        v[1] = __ldcs(b + 1 + 2 * s);
+        v[2] = __ldcs(b + 2 + 2 * s);
+    };
+    u32 now[3], next[3];
+    if (blk < blocks) fetch(blk, now);
+    for (; blk < blocks; blk += 8) {
+        if (blk + 8 < blocks) fetch(blk + 8, next);
+        int lo0 = (int)mxfp4_bytes(now[1] & 0x0F0F0F0Fu), lo1 = (int)mxfp4_bytes(now[2] & 0x0F0F0F0Fu);
+        int hi0 = (int)mxfp4_bytes((now[1] >> 4) & 0x0F0F0F0Fu), hi1 = (int)mxfp4_bytes((now[2] >> 4) & 0x0F0F0F0Fu);
+        float dw = ue4m3_half((now[0] >> (8 * s)) & 255u);
         FOR_TOKENS(32)
-            const int* a = (const int*)(qt + 64ull * blk);
-#pragma unroll
-            for (u32 s = 0; s < 4; s++) {
-                int i = dp4a(lo[2 * s], a[4 * s], 0);
-                i = dp4a(lo[2 * s + 1], a[4 * s + 1], i);
-                i = dp4a(hi[2 * s], a[4 * s + 2], i);
-                i = dp4a(hi[2 * s + 1], a[4 * s + 3], i);
-                acc[t] += dw[s] * dt[2 * blk + s / 2] * (float)i;
-            }
+            int4 a = *(const int4*)(qt + 64ull * blk + 16 * s);
+            int i = dp4a(lo0, a.x, 0);
+            i = dp4a(lo1, a.y, i);
+            i = dp4a(hi0, a.z, i);
+            i = dp4a(hi1, a.w, i);
+            acc[t] += dw * dt[2 * blk + s / 2] * (float)i;
         }
+#pragma unroll
+        for (u32 k = 0; k < 3; k++) now[k] = next[k];
     }
     FAST_END
 }
@@ -2830,6 +2838,41 @@ static __device__ __forceinline__ float4 shuffle_down4(float4 v, u32 by) {
 //   TQ1_0 2 (161; 132 at 1, 155 at 3)                     TQ2_0 2 (232; 214 at 1, 216 at 3)
 DEFINE_QUAD_AHEAD(q4_k, 4)
 DEFINE_QUAD_AHEAD(q5_k, 2)
+
+// NVFP4 (weight_nvfp4): blocks of 64, whole words (36 bytes). Values 32 g + 4 t .. + 3 lie in sub-block s = 2 g + t / 4,
+// at its values 4 (t % 4) .. + 3: the low nibbles of its code word t % 2 for t % 4 < 2, the high nibbles for the others.
+// So a thread reads the scale word and one code word for each of the block's two groups, three loads for its eight
+// values (linear_one_nvfp4 reads a code byte and a scale byte for each value).
+// DECISION (2026-12-12, RTX 5060 Ti, `time_one_token_rows`, weights from memory, 512 to 14,336 rows of 4096 and 14,336
+// columns): faster than linear_one_nvfp4 at every size (512 x 14,336: 68 us against 96; 14,336 x 4096: 293 GB/s against
+// 98), so it runs from the first row (quad_from_rows). A first version kept MXFP4's sums t, t + 8, t + 16, t + 24
+// (four code bytes and four single-float activation loads a block) and read 233 GB/s at best, slower than linear_one
+// below 1,536 rows. AHEAD 4: 2 read 240 and 259 GB/s at the largest shapes, 8 the same as 4 but 3-13% slower at 2048
+// rows.
+struct raw_nvfp4 {
+    u32 scales;
+    u32 codes[2];
+};
+static __device__ __forceinline__ raw_nvfp4 fetch_nvfp4(const u8* row, u32 blk, u32 t) {
+    const u32* b = (const u32*)(row + 36ull * blk);
+    raw_nvfp4 raw;
+    raw.scales = __ldcs(b);
+#pragma unroll
+    for (u32 g = 0; g < 2; g++) raw.codes[g] = __ldcs(b + 1 + 2 * (2 * g + t / 4) + t % 2);
+    return raw;
+}
+static __device__ __forceinline__ void quad_nvfp4(const raw_nvfp4& raw, u32 t, float4* v) {
+    u32 shift = ((t >> 1) & 1u) * 4;
+#pragma unroll
+    for (u32 g = 0; g < 2; g++) {
+        u32 sub = 2 * g + t / 4;
+        float d = ue4m3_half((raw.scales >> (8 * sub)) & 255u);
+        u32 word = raw.codes[g] >> shift;
+        v[g] = make_float4(mxfp4_value(word & 15u) * d, mxfp4_value((word >> 8) & 15u) * d,
+                           mxfp4_value((word >> 16) & 15u) * d, mxfp4_value((word >> 24) & 15u) * d);
+    }
+}
+DEFINE_QUAD_AHEAD(nvfp4, NVFP4_AHEAD)
 
 // Q2_K (weight_q2_k): blocks of 84 bytes, whole words. A thread reads the 16 scale bytes, d and dmin, and of each
 // half's 32 code bytes its own four, which hold its four values of all four groups of the half: seven loads for 32
