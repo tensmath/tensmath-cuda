@@ -104,6 +104,35 @@ typedef unsigned long long u64;
 #define WIDE_ROWS_tq2_0 64
 #define WIDE_ROWS_mxfp4 64
 #define WIDE_ROWS(FORMAT) WIDE_ROWS_##FORMAT
+// The blocks of 128 threads a multiprocessor holds for linear_mma_<format> and linear_mma_moe_<format> (the bound that
+// sets their registers: 128 a thread for 4, 168 for 3). 3 for Q6_K, Q3_K and Q8_0, whose unpacking holds the most words
+// across the tensor-core products: at 4 the products waited on their own fragments and the accumulators spilled.
+// DECISION (2026-12-11, time_tensor_core_tiles, 5 shapes of Llama-3.1-8B and Phi-4-mini at 448 and 2,048 tokens, two
+// alternating rounds on the RTX 5060 Ti): the narrow kernel's time at 3 against 4 Q6_K 0.93, Q3_K 0.92, Q8_0 0.98; Q5_K
+// 0.99 (within the rounds' 2% noise), Q2_K 1.02, Q4_0 1.03, IQ4_XS 1.03, Q4_K 1.04, Q5_0 1.05, IQ4_NL 1.05, MXFP4 1.08
+// (one round), so 4 for those. The wide kernel's two blocks of 256 as they were: one (255 registers) was 15 to 19%
+// slower for Q6_K and Q3_K.
+#define NARROW_BLOCKS_q4_0 4
+#define NARROW_BLOCKS_q5_0 4
+#define NARROW_BLOCKS_q8_0 3
+#define NARROW_BLOCKS_q4_k 4
+#define NARROW_BLOCKS_q5_k 4
+#define NARROW_BLOCKS_q6_k 3
+#define NARROW_BLOCKS_q3_k 3
+#define NARROW_BLOCKS_iq4_xs 4
+#define NARROW_BLOCKS_iq4_nl 4
+#define NARROW_BLOCKS_q2_k 4
+#define NARROW_BLOCKS_iq2_xxs 4
+#define NARROW_BLOCKS_iq2_xs 4
+#define NARROW_BLOCKS_iq2_s 4
+#define NARROW_BLOCKS_iq3_xxs 4
+#define NARROW_BLOCKS_iq3_s 4
+#define NARROW_BLOCKS_iq1_s 4
+#define NARROW_BLOCKS_iq1_m 4
+#define NARROW_BLOCKS_tq1_0 4
+#define NARROW_BLOCKS_tq2_0 4
+#define NARROW_BLOCKS_mxfp4 4
+#define NARROW_BLOCKS(FORMAT) NARROW_BLOCKS_##FORMAT
 #define CHUNK 128
 #define STRIDE (CHUNK + 16)
 // The most words of weights a thread reads for one chunk (Q5_K: 4 of header, 8 of codes, 8 of fifth bits).
@@ -1201,7 +1230,7 @@ static __device__ __forceinline__ void mma_k16_u8s8(int* d, u32 a0, u32 a1, u32 
             if (r < rows && tok < n) out(r, tok, acc[i][j][e]);                                               \
         }                                                                                                     \
     }                                                                                                         \
-    extern "C" __global__ void __launch_bounds__(128, 4)                                                      \
+    extern "C" __global__ void __launch_bounds__(128, NARROW_BLOCKS(FORMAT))                                  \
         linear_mma_##FORMAT(const u8* w, u64 first_row, u64 row_bytes, const signed char* qs,                 \
                             const float* dq, float* y, u32 cols, u32 n, u32 rows, u64 first_output,           \
                             u64 row_step, u64 token_step, const float* bias, u32 affine, u32 has_bias,        \
@@ -1222,7 +1251,7 @@ static __device__ __forceinline__ void mma_k16_u8s8(int* d, u32 a0, u32 a1, u32 
             y[first_output + (u64)r * row_step + (u64)tok * token_step] = v;                                  \
         });                                                                                                   \
     }                                                                                                         \
-    extern "C" __global__ void __launch_bounds__(128, 4)                                                      \
+    extern "C" __global__ void __launch_bounds__(128, NARROW_BLOCKS(FORMAT))                                  \
         linear_mma_moe_##FORMAT(const u8* w, u64 expert_rows, u64 row_offset, u64 row_bytes, const u32* runs,  \
                                 const signed char* qs, const float* dq, float* y, u64 ld, u32 cols, u32 rows,  \
                                 const float* scales, u32 has_scales, u32 affine) {                            \

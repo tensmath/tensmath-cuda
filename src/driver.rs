@@ -64,7 +64,7 @@
 //! - Unified memory, and sharing a buffer between GPUs.
 //! - Windows is expected to work (`nvcuda.dll`) and has not been run.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -99,6 +99,38 @@ const ATTRIBUTE_READ_ONLY_HOST_REGISTER: c_int = 113;
 /// `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES`.
 const FUNCTION_MAX_DYNAMIC_SHARED: c_int = 8;
 
+/// cuLaunchKernelEx(const CUlaunchConfig*, CUfunction, void** kernelParams, void** extra).
+type LaunchKernelEx =
+    unsafe extern "C" fn(*const LaunchConfig, CuHandle, *mut *mut c_void, *mut *mut c_void) -> CuResult;
+
+/// CUlaunchAttribute (cuda.h): an attribute's id, padding to 8 bytes, and its value, a union of 64 bytes.
+#[repr(C)]
+struct LaunchAttribute {
+    id: c_uint,
+    pad: [u8; 4],
+    value: [u64; 8],
+}
+
+/// CUlaunchConfig (cuda.h).
+#[repr(C)]
+struct LaunchConfig {
+    grid: [c_uint; 3],
+    block: [c_uint; 3],
+    shared_bytes: c_uint,
+    stream: CuHandle,
+    attributes: *mut LaunchAttribute,
+    attribute_count: c_uint,
+}
+
+/// CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION: the launch may start before the kernel queued before
+/// it ends; it waits for that kernel where it says so (griddepcontrol.wait).
+const LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION: c_uint = 6;
+
+/// The markers a kernel source writes (tensmath-cuda's kernels/griddep.cuh) and what they become on a GPU that
+/// takes dependent launches: PTX comments elsewhere.
+const MARK_WAIT: &str = "// tens:griddepcontrol.wait";
+const MARK_LAUNCH: &str = "// tens:griddepcontrol.launch_dependents";
+
 /// The names `libcuda` goes by, tried in order.
 #[cfg(not(windows))]
 const LIBRARY_NAMES: [&str; 2] = ["libcuda.so.1", "libcuda.so"];
@@ -112,6 +144,9 @@ macro_rules! driver_functions {
         /// The driver functions this backend calls, looked up once in the loaded library.
         struct Driver {
             $( $field: unsafe extern "C" fn($($arg),*) -> CuResult, )*
+            /// cuLaunchKernelEx (drivers of CUDA 11.8 on), for launches with attributes; None if the driver
+            /// lacks it (`dependent launches` in the module header).
+            launch_kernel_ex: Option<LaunchKernelEx>,
             /// Keeps the library loaded for as long as the function pointers above are used.
             _library: libloading::Library,
         }
@@ -129,7 +164,11 @@ macro_rules! driver_functions {
                             .map_err(|error| format!("the driver library lacks {}: {error}", $symbol))?
                     };
                 )*
-                Ok(Driver { $( $field, )* _library: library })
+                // Its absence is not an error: launches then go without attributes.
+                let launch_kernel_ex: Option<LaunchKernelEx> =
+                    // SAFETY: as above; cuLaunchKernelEx's C signature is `LaunchKernelEx`'s (cuda.h).
+                    unsafe { library.get::<LaunchKernelEx>(b"cuLaunchKernelEx").ok().map(|f| *f) };
+                Ok(Driver { $( $field, )* launch_kernel_ex, _library: library })
             }
         }
     };
@@ -241,6 +280,9 @@ struct Shared {
     handle: CuDevice,
     /// The device's primary context, retained once and never released (see the module header).
     context: CuHandle,
+    /// Whether kernels with a dependent-launch marker are launched as dependent launches: compute capability 9.0 or
+    /// later, a driver with cuLaunchKernelEx, and TENSMATH_CUDA_PDL not "0".
+    dependent_launch: bool,
 }
 
 // SAFETY: `context` is an opaque handle. The CUDA driver API is thread-safe, and a context may be
@@ -339,7 +381,14 @@ impl Device {
                 describe(driver, code)
             )));
         }
-        let device = Device { shared: Arc::new(Shared { driver, ordinal, handle, context }) };
+        let mut major: c_int = 0;
+        // SAFETY: cuDeviceGetAttribute writes one int for a valid attribute number and device handle.
+        let known = unsafe { (driver.device_attribute)(&mut major, ATTRIBUTE_COMPUTE_MAJOR, handle) } == 0;
+        let dependent_launch = known
+            && major >= 9
+            && driver.launch_kernel_ex.is_some()
+            && std::env::var_os("TENSMATH_CUDA_PDL").is_none_or(|v| v != "0");
+        let device = Device { shared: Arc::new(Shared { driver, ordinal, handle, context, dependent_launch }) };
         open.insert(ordinal, device.clone());
         Ok(device)
     }
@@ -366,7 +415,12 @@ impl Device {
     /// [`Error::Driver`] if the driver rejects the text. The usual cause is a driver older than
     /// the compiler that wrote it: the message then says the PTX version is not supported.
     pub fn load_module(&self, ptx: &str) -> Result<Module> {
-        let text = CString::new(ptx)
+        let (ptx, waits) = if self.shared.dependent_launch && ptx.contains(MARK_WAIT) {
+            dependent_ptx(ptx)
+        } else {
+            (std::borrow::Cow::Borrowed(ptx), HashSet::new())
+        };
+        let text = CString::new(ptx.as_ref())
             .map_err(|_| Error::Unsupported { detail: "kernel code (PTX) must not contain a NUL byte".to_string() })?;
         self.shared.current()?;
         let mut handle: CuHandle = std::ptr::null_mut();
@@ -374,7 +428,7 @@ impl Device {
         // cuModuleLoadData reads; it writes one module handle. The context is current.
         let code = unsafe { (self.shared.driver.module_load_data)(&mut handle, text.as_ptr().cast()) };
         self.shared.check("compiling kernel code for the GPU", code)?;
-        Ok(Module { inner: Arc::new(ModuleHandle { shared: Arc::clone(&self.shared), handle }) })
+        Ok(Module { inner: Arc::new(ModuleHandle { shared: Arc::clone(&self.shared), handle, waits }) })
     }
 
     /// The GPU's name, memory and properties, as the driver reports them now.
@@ -892,6 +946,8 @@ impl Device {
 struct ModuleHandle {
     shared: Arc<Shared>,
     handle: CuHandle,
+    /// The kernels whose code waits for the kernel before them (`dependent_ptx`): launched as dependent launches.
+    waits: HashSet<String>,
 }
 
 // SAFETY: as for `Shared`: an opaque driver handle, used only through the thread-safe driver API
@@ -939,7 +995,8 @@ impl Module {
         // call writes one function handle.
         let code = unsafe { (shared.driver.module_get_function)(&mut handle, self.inner.handle, c_name.as_ptr()) };
         shared.check("looking up a kernel by name", code)?;
-        Ok(Function { module: Arc::clone(&self.inner), handle })
+        let dependent = self.inner.waits.contains(name);
+        Ok(Function { module: Arc::clone(&self.inner), handle, dependent })
     }
 }
 
@@ -968,6 +1025,8 @@ pub enum KernelArg<'a> {
 pub struct Function {
     module: Arc<ModuleHandle>,
     handle: CuHandle,
+    /// Launched as a dependent launch (its code waits for the kernel before it: `dependent_ptx`).
+    dependent: bool,
 }
 
 // SAFETY: as for `Shared`: an opaque driver handle, used only through the thread-safe driver API
@@ -1052,6 +1111,28 @@ impl Function {
         }
         let mut pointers: Vec<*mut c_void> = values.iter_mut().map(|value| std::ptr::from_mut(value).cast()).collect();
         shared.current()?;
+        if let (true, Some(launch_ex)) = (self.dependent, shared.driver.launch_kernel_ex) {
+            let mut attribute = LaunchAttribute {
+                id: LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
+                pad: [0; 4],
+                // programmaticStreamSerializationAllowed, an int at the start of the value: 1.
+                value: [1, 0, 0, 0, 0, 0, 0, 0],
+            };
+            let config = LaunchConfig {
+                grid,
+                block,
+                shared_bytes,
+                stream: std::ptr::null_mut(),
+                attributes: &mut attribute,
+                attribute_count: 1,
+            };
+            // SAFETY: as cuLaunchKernel below, the configuration giving the same grid, block, shared memory and
+            // (default) stream, and one attribute that lives across the call. The kernel's code waits
+            // (griddepcontrol.wait) before it touches memory the kernels before it write, which is what the
+            // attribute needs (`dependent_ptx`).
+            let code = unsafe { launch_ex(&config, self.handle, pointers.as_mut_ptr(), std::ptr::null_mut()) };
+            return shared.check("starting a kernel on the GPU", code);
+        }
         // SAFETY: the function handle is alive (its module is held by `self`); `pointers` has one
         // valid pointer per argument and lives across the call, as do the values behind them; the
         // stream is null (the default stream) and there are no extra options. That the arguments
@@ -1100,6 +1181,35 @@ impl Function {
         buffer.check_range(offset, 0)?;
         Ok(buffer.address + offset as u64)
     }
+}
+
+/// PTX whose dependent-launch markers (kernels/griddep.cuh) are made instructions, for a GPU that takes dependent
+/// launches (compute capability 9.0 on), and the kernels that then wait. The markers are PTX comments, which the PTX
+/// written for older GPUs (sm_75, sm_80) keeps as they are; here each becomes griddepcontrol.wait or
+/// griddepcontrol.launch_dependents, and the target sm_90 (PTX ISA 7.8 on, which the kernels' 8.0 is), so the
+/// same text serves every GPU. A kernel launched as a dependent launch may start while the kernel before it still
+/// runs: each marked kernel waits as its first step, before it reads or writes memory, so what overlaps is the
+/// launch itself and the start of its blocks. Kernels without the marker launch as before.
+fn dependent_ptx(ptx: &str) -> (std::borrow::Cow<'_, str>, HashSet<String>) {
+    let mut text =
+        ptx.replace(MARK_WAIT, "griddepcontrol.wait;").replace(MARK_LAUNCH, "griddepcontrol.launch_dependents;");
+    for old in [".target sm_75", ".target sm_80", ".target sm_86", ".target sm_89"] {
+        if text.contains(old) {
+            text = text.replacen(old, ".target sm_90", 1);
+        }
+    }
+    // Each kernel's code runs from its `.entry` to the next one's.
+    let mut waits = HashSet::new();
+    let starts: Vec<usize> = text.match_indices(".entry ").map(|(i, _)| i).collect();
+    for (k, &start) in starts.iter().enumerate() {
+        let end = starts.get(k + 1).copied().unwrap_or(text.len());
+        let body = &text[start..end];
+        let name = body[".entry ".len()..].split(|c: char| c == '(' || c.is_whitespace()).next().unwrap_or("");
+        if body.contains("griddepcontrol.wait;") && !name.is_empty() {
+            waits.insert(name.to_string());
+        }
+    }
+    (std::borrow::Cow::Owned(text), waits)
 }
 
 #[cfg(test)]

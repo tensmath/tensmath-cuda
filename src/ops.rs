@@ -1898,15 +1898,27 @@ pub(crate) mod tests {
             assert_same_bits("rope_qk q", &back(&gpu, &q2, qv.len()), &back(&gpu, &q1, qv.len()));
             assert_same_bits("rope_qk k", &back(&gpu, &k2, kv.len()), &back(&gpu, &k1, kv.len()));
         }
-        let w = gpu.upload_vector(&floats(56, 256, 1.0)).unwrap().unwrap();
+        // Rows of 256, 4,096, 3,000 (a tail past whole groups of 32) and 13,000 values.
+        for width in [256usize, 4096, 3000, 13_000] {
+            let w = gpu.upload_vector(&floats(56, width, 1.0)).unwrap().unwrap();
+            let (xa, ya) = (floats(57, 3 * width, 4.0), floats(58, 3 * width, 4.0));
+            let (mut x1, y_gpu, mut h1) = (on_gpu(&gpu, &xa), on_gpu(&gpu, &ya), on_gpu(&gpu, &xa));
+            gpu.add(&mut x1, 0, &y_gpu, 0, xa.len()).unwrap();
+            gpu.rms_norm(&x1, 0, &mut h1, 0, &w, 3, width, 1e-6).unwrap();
+            let (mut x2, mut h2) = (on_gpu(&gpu, &xa), on_gpu(&gpu, &xa));
+            gpu.add_rms_norm(&mut x2, &y_gpu, &mut h2, &w, 3, width, 1e-6).unwrap();
+            assert_same_bits(
+                &format!("add_rms_norm x {width}"),
+                &back(&gpu, &x2, xa.len()),
+                &back(&gpu, &x1, xa.len()),
+            );
+            assert_same_bits(
+                &format!("add_rms_norm h {width}"),
+                &back(&gpu, &h2, xa.len()),
+                &back(&gpu, &h1, xa.len()),
+            );
+        }
         let (xa, ya) = (floats(57, 3 * 256, 4.0), floats(58, 3 * 256, 4.0));
-        let (mut x1, y_gpu, mut h1) = (on_gpu(&gpu, &xa), on_gpu(&gpu, &ya), on_gpu(&gpu, &xa));
-        gpu.add(&mut x1, 0, &y_gpu, 0, xa.len()).unwrap();
-        gpu.rms_norm(&x1, 0, &mut h1, 0, &w, 3, 256, 1e-6).unwrap();
-        let (mut x2, mut h2) = (on_gpu(&gpu, &xa), on_gpu(&gpu, &xa));
-        gpu.add_rms_norm(&mut x2, &y_gpu, &mut h2, &w, 3, 256, 1e-6).unwrap();
-        assert_same_bits("add_rms_norm x", &back(&gpu, &x2, xa.len()), &back(&gpu, &x1, xa.len()));
-        assert_same_bits("add_rms_norm h", &back(&gpu, &h2, xa.len()), &back(&gpu, &h1, xa.len()));
         let (kk, vv) = (on_gpu(&gpu, &xa), on_gpu(&gpu, &ya));
         let (mut kd, mut vd) = (gpu.device.allocate(2 * 800).unwrap(), gpu.device.allocate(2 * 800).unwrap());
         gpu.kv_store2(&kk, &vv, &mut kd, &mut vd, 16, 700).unwrap();

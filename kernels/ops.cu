@@ -34,6 +34,7 @@
 //     rms_norm_in_place), each value with the same operations in the same order.
 extern "C" __global__ void rms_norm_parts(float* x0, const float* w0, u32 rows0, float* x1, const float* w1, u32 rows1,
                                           float* x2, const float* w2, u32 rows2, u32 width, float eps) {
+    grid_start();
     u32 part = blockIdx.y;
     float* x = part == 0 ? x0 : part == 1 ? x1 : x2;
     const float* w = part == 0 ? w0 : part == 1 ? w1 : w2;
@@ -68,6 +69,7 @@ extern "C" __global__ void rms_norm_pair_add(float* o, const float* m, const flo
 
 // rms_norm of row blockIdx.x of x into the same row of y. One block per row.
 extern "C" __global__ void rms_norm(const float* x, float* y, const float* w, u32 width, float eps) {
+    grid_start();
     u64 offset = (u64)blockIdx.x * width;
     rms_norm_row(x + offset, y + offset, w, width, eps);
 }
@@ -83,6 +85,7 @@ extern "C" __global__ void rms_norm_groups(const float* x, float* y, const float
 
 // rms_norm of row blockIdx.x of x, in place. One block per row.
 extern "C" __global__ void rms_norm_in_place(float* x, const float* w, u32 width, float eps) {
+    grid_start();
     float* row = x + (u64)blockIdx.x * width;
     rms_norm_row(row, row, w, width, eps);
 }
@@ -131,6 +134,7 @@ extern "C" __global__ void finish(const float* src, float* dst, const float* bia
 // n_rot / 2 pairs, cos then sin). In place on x, which is [n, heads, d]. One thread per (token, head,
 // pair).
 extern "C" __global__ void rope(float* x, const float* cs, u32 n, u32 heads, u32 d, u32 n_rot, u32 neox) {
+    grid_start();
     u32 pairs = n_rot / 2;
     u64 index = (u64)blockIdx.x * blockDim.x + threadIdx.x;
     if (index >= (u64)n * heads * pairs) return;
@@ -149,6 +153,7 @@ extern "C" __global__ void rope(float* x, const float* cs, u32 n, u32 heads, u32
 // `rope` of Q (hq heads) and of K (hk heads) in one launch: the heads of a token are Q's then K's.
 extern "C" __global__ void rope_qk(float* q, float* k, const float* cs, u32 n, u32 hq, u32 hk, u32 d, u32 n_rot,
                                    u32 neox) {
+    grid_start();
     u32 pairs = n_rot / 2, heads = hq + hk;
     u64 index = (u64)blockIdx.x * blockDim.x + threadIdx.x;
     if (index >= (u64)n * heads * pairs) return;
@@ -166,6 +171,7 @@ extern "C" __global__ void rope_qk(float* q, float* k, const float* cs, u32 n, u
 
 // x[i] *= s, in place (the query scale of gemma3 and phi3).
 extern "C" __global__ void scale(float* x, u64 count, float s) {
+    grid_start();
     u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) x[i] = x[i] * s;
 }
@@ -173,12 +179,14 @@ extern "C" __global__ void scale(float* x, u64 count, float s) {
 // Gemma's final soft-capping: x = tanh(x / cap) * cap, in place, with the
 // defined tanh; the division is IEEE, as Rust's.
 extern "C" __global__ void softcap(float* x, u64 count, float cap) {
+    grid_start();
     u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) x[i] = def_tanh(x[i] / cap) * cap;
 }
 
 // x[i] += y[i], in place on x (the residual connections).
 extern "C" __global__ void add(float* x, const float* y, u64 count) {
+    grid_start();
     u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) x[i] = x[i] + y[i];
 }
@@ -186,6 +194,7 @@ extern "C" __global__ void add(float* x, const float* y, u64 count) {
 // `add` and then `rms_norm` of the sum into h, one block per row: the residual connection and the next
 // norm, which always follow each other, in one launch. The same operations in the same order.
 extern "C" __global__ void add_rms_norm(float* x, const float* y, float* h, const float* w, u32 width, float eps) {
+    grid_start();
     u64 offset = (u64)blockIdx.x * width;
     // Four values a thread at a time, read before they are used (see warp_dot); the same additions.
     u32 i = threadIdx.x;
@@ -207,6 +216,7 @@ extern "C" __global__ void add_rms_norm(float* x, const float* y, float* h, cons
 // The fast mode's rounding of activations for BF16 weights (as llama.cpp's CPU code rounds them): each value to the
 // nearest bfloat16, ties to even, NaN quieted (as tensmath's dtype::f32_to_bf16_bits), kept as f32.
 extern "C" __global__ void round_bf16(const float* x, float* y, u64 count) {
+    grid_start();
     u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
     u32 u = __float_as_uint(x[i]);
@@ -226,6 +236,7 @@ extern "C" __global__ void round_bf16(const float* x, float* y, u64 count) {
 // u + v, the upper u - v: the same operations), the larger ones through shared memory, a barrier each; before, every
 // span took a barrier (n = 128: 7 against 2).
 extern "C" __global__ void fwht_chunks(float* x, u64 chunks, u32 n) {
+    grid_start();
     __shared__ float s[1024];
     u64 c = blockIdx.x;
     u32 t = threadIdx.x;
@@ -250,6 +261,7 @@ extern "C" __global__ void fwht_chunks(float* x, u64 chunks, u32 n) {
 
 // tensmath::ops::swiglu: g = g / (1 + exp(-g)) * u, in place on g.
 extern "C" __global__ void swiglu(float* g, const float* u, u64 count) {
+    grid_start();
     u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {
         float x = g[i];
@@ -340,6 +352,7 @@ extern "C" __global__ void swiglu_oai(float* g, const float* u, u64 count, const
 // tensmath::ops::geglu: g = 0.5 * x * (1 + tanh(k * x * (1 + 0.044715 * x * x))) * u, in place on g, with
 // k = sqrt(2 / pi) as the CPU computes it (passed in).
 extern "C" __global__ void geglu(float* g, const float* u, u64 count, float k) {
+    grid_start();
     u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {
         float x = g[i];

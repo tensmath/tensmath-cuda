@@ -1,5 +1,30 @@
 # Changes
 
+## 0.2.5
+
+- Faster products of a few hundred tokens for Q6_K, Q3_K and Q8_0 weights: their narrow tensor-core kernels
+  (`linear_mma_<format>` and `linear_mma_moe_<format>`) run three blocks a multiprocessor instead of four, so that
+  each thread has 168 registers and the unpacked weights no longer crowd the tensor-core loop. The same values. The
+  narrow kernel's time on Llama-3.1-8B's and Phi-4-mini's shapes: Q6_K 7% less, Q3_K 8%, Q8_0 2%; Llama-3.1-8B
+  Q4_K_M's 448-token prompt 1.5% faster, gemma-4-E2B Q5_K_M's up to 1.7%, on an RTX 5060 Ti. The other formats timed
+  faster at four and keep it.
+- Faster one-token products (generating) for Q6_K weights: a warp reads its four blocks' bytes as whole 16-byte lines
+  into shared memory, the next four's sent first, where it read each 2-byte-aligned word a byte at a time (58 loads a
+  lane a block, which filled the load queue). Llama-3.1-8B's down projection 126 -> 123 us. The same values.
+- Dependent launches on GPUs of compute capability 9.0 and later (RTX 40 and 50 series, H100): a kernel whose source
+  marks where it starts to need the kernel before it (`grid_start()`, `kernels/griddep.cuh`) is launched with
+  programmatic stream serialization, so that its launch and the start of its blocks overlap the end of the kernel
+  before; it waits there before it reads or writes memory. The markers are PTX comments, which the library makes
+  instructions when it loads a module on such a GPU, so the same PTX serves every GPU. Marked: the fast products for
+  a few tokens, the packing, the norms, RoPE, the rotation and the small element-wise kernels. Generation 1 to 2.5%
+  faster (gemma-4-E2B 158 -> 162 tokens a second after 400 tokens, Llama-3.1-8B 81.1 -> 82.1); prompts unchanged;
+  the same values. `TENSMATH_CUDA_PDL=0` turns it off. `HEADERS` lists `griddep.cuh`.
+- The fast products for a few tokens ask for the first 1 KB of each weight row in L2 before they wait for the kernel
+  before them, so that under a dependent launch it comes from memory while that kernel ends: generation 0.3 to 2%
+  faster (gemma-4-E2B 162 -> 165 tokens a second after 400 tokens). The same values.
+- The fast kernels for a few tokens run blocks of 2 warps instead of 8, so that a matrix leaves less of a last, partly
+  filled wave of blocks: generation 0.3 to 1% faster (gemma-4-E2B 1%). The same values.
+
 ## 0.2.4
 
 - Faster products of many tokens (prompts) for Q4_K and Q5_K weights: the wide tensor-core kernel

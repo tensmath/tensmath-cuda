@@ -409,6 +409,10 @@ static __device__ __forceinline__ void group_q6_k(const u8* row, u32 blk, u32 la
 // it for one token). The IQ formats read ggml's grids and sign tables, generated below.
 
 #include "iq.cuh"
+#include "griddep.cuh"
+
+// Asks for the 128-byte line holding p in L2, without waiting for it.
+static __device__ __forceinline__ void prefetch_l2(const void* p) { asm volatile("prefetch.global.L2 [%0];" ::"l"(p)); }
 
 // KVALUES_IQ4NL[code] for a code below 16, from the table's bytes held in four constant words: byte code & 7 of the
 // first two words, or of the last two when bit 3 is set, read as a signed byte. The same integer, and so the same
@@ -2014,6 +2018,7 @@ static __device__ __forceinline__ float round_to_half(float x) {
 // d = amax / 127 (multiplied by 1 / d), and d[b] the f32 value of d's f16 form.
 #ifdef TENSMATH_FORMAT_common
 extern "C" __global__ void pack_q8_0(const float* x, signed char* qs, u64 d_at, u64 blocks) {
+    grid_start();
     float* d = (float*)((u8*)qs + d_at);
     u32 lane = threadIdx.x % 32;
     u64 b = (u64)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
@@ -2032,6 +2037,7 @@ extern "C" __global__ void pack_q8_0(const float* x, signed char* qs, u64 d_at, 
 // iscale = -127 / mx, qs = min(127, rint(iscale * x)), d = 1 / iscale; a zero block for amax 0.
 #ifdef TENSMATH_FORMAT_common
 extern "C" __global__ void pack_q8_k(const float* x, signed char* qs, u64 d_at, u64 blocks) {
+    grid_start();
     float* d = (float*)((u8*)qs + d_at);
     u32 lane = threadIdx.x % 32;
     u64 b = (u64)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
@@ -2111,11 +2117,22 @@ static __device__ __forceinline__ void fast_store(float* acc, float* y, u64 firs
     const u8 *w, u64 first_row, u64 row_bytes, const signed char *qs, const float *dq, float *y,    \
         u32 cols, u32 rows, u32 n, u64 first_output, const float *bias, u32 affine, u32 has_bias,    \
         float scale
+// FAST_ROW asks for the first 1 KB of the warp's weight row in L2 (eight 128-byte lines, lanes 0 to 7) before it
+// waits for the kernel before it (grid_start): the weights are never written while a model runs, so under a
+// dependent launch the row's start comes from memory while that kernel ends. The same values. DECISION (2026-12-11,
+// tokens a second generated after about 400 and 4,000 tokens, two rounds): the whole row, Llama-3.1-8B 82.0 -> 80.4 and
+// Phi-4-mini 159.4 -> 156.9 (lines fetched ahead left L2 before they were read), gemma-4-E2B 162.0 -> 164.0; the
+// first 1 KB, Llama 82.0 -> 82.4 and 77.0 -> 77.3, gemma-4-E2B 162.0 -> 165.1 and 153.4 -> 156.4, Phi-4-mini 159.4 ->
+// 160.3 and 141.4 -> 142.3.
 #define FAST_ROW                                                                                    \
     u32 lane = threadIdx.x % 32;                                                                    \
     u64 r = (u64)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;                                 \
-    if (r >= rows) return;                                                                          \
     const u8* row = w + (first_row + r) * row_bytes;                                                \
+    if (r < rows) {                                                                                 \
+        if (lane < 8 && 128 * lane < row_bytes) prefetch_l2(row + 128 * lane);                     \
+    }                                                                                               \
+    grid_start();                                                                                   \
+    if (r >= rows) return;                                                                          \
     float acc[TOK];                                                                                 \
     _Pragma("unroll") for (u32 t = 0; t < TOK; t++) acc[t] = 0.0f;
 #define FAST_END fast_store<TOK>(acc, y, first_output, n, bias, first_row, r, lane, affine, has_bias, scale);
@@ -2144,6 +2161,7 @@ static __device__ __forceinline__ void fast_store(float* acc, float* y, u64 firs
                                                          float* y, u64 y_step, u32 cols, u32 rows,   \
                                                          const float* scales, u32 has_scales,        \
                                                          u32 affine) {                               \
+        grid_start(); /* before the ids, which the kernel before writes */                          \
         u32 slot = blockIdx.y, e = ids[slot];                                                       \
         float scale = has_scales ? scales[e] : 1.0f;                                                \
         fast_##FORMAT<1>(w, (u64)e * expert_rows, row_bytes, qs + slot * q_step, dq + slot * d_step, \
@@ -2208,39 +2226,81 @@ DEFINE_FAST_K4(q5_k, 176, 48, 1)
 // Q6_K x Q8_K. Value 128 h + 32 g + l is d * sc[(128 h + 32 g + l) / 16] * (q - 32), q from the nibble of
 // ql[64 h + 32 (g & 1) + l] (low for g < 2) and bits 2 g of qh[32 h + l]. A warp takes four blocks at a time,
 // eight lanes each; lane i takes positions l = 4 i .. 4 i + 3 of both halves and all four groups (32
-// values, one scale per (h, g)). Blocks are 210 bytes, so their bytes are read in 2-byte halves.
+// values, one scale per (h, g)).
+// Blocks are 210 bytes, so only 2-byte aligned. The warp's four blocks are 840 bytes in a row: the warp reads the
+// 16-byte lines that hold them (at most 54, two a lane), the next four's sent before this four's are used, and puts
+// them in shared memory, where each lane reads its bytes. DECISION (2026-12-11): read from global memory 2 bytes at
+// a time (a byte a load, 58 loads a lane a block), the loads filled the queue (Nsight Compute: lg_throttle 36 to 40%
+// of the stalls) and Llama-3.1-8B's Q6_K products ran at 392 GB/s, llama.cpp's at 415. The same arithmetic in the
+// same order: the same bits.
 static __device__ __forceinline__ u32 le32_at(const u8* p) { return le16(p) | (le16(p + 2) << 16); }
+#define Q6_STAGE_LINES 56
+static __device__ __forceinline__ u32 le16_shared(const u8* p) { return *(const unsigned short*)p; }
+static __device__ __forceinline__ u32 le32_shared(const u8* p) { return le16_shared(p) | (le16_shared(p + 2) << 16); }
 template <u32 TOK>
 static __device__ __forceinline__ void fast_q6_k(FAST_ARGS) {
+    // A warp's lines, for blocks of up to 8 warps (fast.rs launches FAST_WARPS, 2).
+    __shared__ __align__(16) uint4 stage[8][Q6_STAGE_LINES];
     FAST_ROW
-    u32 bo = lane / 8, i = lane % 8, l = 4 * i;
-    for (u32 blk = bo; blk < cols / 256; blk += 4) {
-        const u8* b = row + 210ull * blk;
-        u32 code[8];
-        int sc[8];
+    u32 bo = lane / 8, i = lane % 8, l = 4 * i, warp = threadIdx.x / 32;
+    u32 nbk = cols / 256;
+    // The lines holding blocks g0 .. g0 + 3 (fewer at the row's end): from `lines_at`, `count` of them; the blocks
+    // start `skew` bytes into the first.
+    const uint4* at = nullptr;
+    u32 count = 0, skew = 0;
+    auto span = [&](u32 g0) {
+        const u8* start = row + 210ull * g0;
+        u32 bytes = 210 * min(4u, nbk - g0);
+        skew = (u32)((u64)start & 15u);
+        at = (const uint4*)(start - skew);
+        count = (skew + bytes + 15) / 16;
+    };
+    uint4 c0 = make_uint4(0, 0, 0, 0), c1 = make_uint4(0, 0, 0, 0);
+    if (nbk > 0) {
+        span(0);
+        if (lane < count) c0 = at[lane];
+        if (lane + 32 < count) c1 = at[lane + 32];
+    }
+    for (u32 g0 = 0; g0 < nbk; g0 += 4) {
+        u32 here = count, here_skew = skew;
+        if (lane < here) stage[warp][lane] = c0;
+        if (lane + 32 < here) stage[warp][lane + 32] = c1;
+        if (g0 + 4 < nbk) {
+            span(g0 + 4);
+            if (lane < count) c0 = at[lane];
+            if (lane + 32 < count) c1 = at[lane + 32];
+        }
+        __syncwarp();
+        u32 blk = g0 + bo;
+        if (blk < nbk) {
+            const u8* b = (const u8*)stage[warp] + here_skew + 210 * bo;
+            u32 code[8];
+            int sc[8];
 #pragma unroll
-        for (u32 h = 0; h < 2; h++) {
-            u32 q0 = le32_at(b + 64 * h + l), q1 = le32_at(b + 64 * h + 32 + l);
-            u32 qh = le32_at(b + 128 + 32 * h + l);
+            for (u32 h = 0; h < 2; h++) {
+                u32 q0 = le32_shared(b + 64 * h + l), q1 = le32_shared(b + 64 * h + 32 + l);
+                u32 qh = le32_shared(b + 128 + 32 * h + l);
 #pragma unroll
-            for (u32 g = 0; g < 4; g++) {
-                u32 byte = (g & 1u) ? q1 : q0;
-                u32 low = g < 2 ? (byte & 0x0F0F0F0Fu) : ((byte >> 4) & 0x0F0F0F0Fu);
-                code[4 * h + g] = low | (((qh >> (2 * g)) & 0x03030303u) << 4);
-                sc[4 * h + g] = (int)(signed char)b[192 + 8 * h + 2 * g + i / 4];
+                for (u32 g = 0; g < 4; g++) {
+                    u32 byte = (g & 1u) ? q1 : q0;
+                    u32 low = g < 2 ? (byte & 0x0F0F0F0Fu) : ((byte >> 4) & 0x0F0F0F0Fu);
+                    code[4 * h + g] = low | (((qh >> (2 * g)) & 0x03030303u) << 4);
+                    sc[4 * h + g] = (int)(signed char)b[192 + 8 * h + 2 * g + i / 4];
+                }
+            }
+            float d = half_to_float(le16_shared(b + 208));
+            FOR_TOKENS(256)
+                const int* a = (const int*)(qt + 256ull * blk);
+                int s = 0;
+#pragma unroll
+                for (u32 hg = 0; hg < 8; hg++) {
+                    int av = a[(32 * hg + l) / 4];
+                    s += (dp4a((int)code[hg], av, 0) - 32 * dp4a(0x01010101, av, 0)) * sc[hg];
+                }
+                acc[t] += d * dt[blk] * (float)s;
             }
         }
-        float d = half_to_float(le16(b + 208));
-        FOR_TOKENS(256)
-            const int* a = (const int*)(qt + 256ull * blk);
-            int s = 0;
-#pragma unroll
-            for (u32 hg = 0; hg < 8; hg++) {
-                int av = a[(32 * hg + l) / 4];
-                s += (dp4a((int)code[hg], av, 0) - 32 * dp4a(0x01010101, av, 0)) * sc[hg];
-            }
-            acc[t] += d * dt[blk] * (float)s;
-        }
+        __syncwarp();
     }
     FAST_END
 }

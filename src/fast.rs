@@ -91,7 +91,15 @@ use crate::driver::{Function, GpuBuffer, KernelArg, Module};
 use crate::pool::PooledBuffer;
 
 use super::{Error, Result};
-use super::{Gpu, GpuWeights, Laid, Place, WARPS_PER_BLOCK};
+use super::{Gpu, GpuWeights, Laid, Place};
+
+/// Warps (a weight row each) in a block of the fast kernels for a few tokens: 2. DECISION (2026-12-11, tokens a
+/// second generated after prompts of about 400 and 4,000 tokens, two rounds, RTX 5060 Ti): 8 -> 4 -> 2 warps,
+/// Llama-3.1-8B 80.9 -> 81.0 -> 81.1 and 76.1 -> 76.2 -> 76.3, gemma-4-E2B 156.5 -> 157.5 -> 157.9 and 149.1 -> 149.7
+/// -> 150.1, Phi-4-mini 157.0 -> 157.5 -> 157.5 and 138.6 -> 138.8 -> 138.9: smaller blocks leave less of a last,
+/// partly filled wave (Llama's down projection, 4,096 rows: 512 blocks of 8 were 2.4 waves on 36 multiprocessors).
+/// A row's sum is the same whichever block holds it: the same bits.
+const FAST_WARPS: usize = 2;
 use tensmath::DTypeId;
 
 pub use tensmath::packing::Packing;
@@ -423,7 +431,7 @@ impl Gpu {
                     KernelArg::U32(0),
                     KernelArg::F32(1.0),
                 ];
-                let blocks = as_u32(rows.div_ceil(WARPS_PER_BLOCK))?;
+                let blocks = as_u32(rows.div_ceil(FAST_WARPS))?;
                 // SAFETY: linear_fast_<format> / linear_fast_few<k>_<format> / linear_fast_many_<format>(..., u32
                 // rows, u32 n, u64
                 // first_output, const float* bias, u32 affine, u32 has_bias, float scale) with 1 <= n <
@@ -431,7 +439,7 @@ impl Gpu {
                 // above), n packed rows of `cols` values with their scales (the packing of n rows of cols,
                 // checked above), writes y[first_output + r * n + t] for r < rows, t < n (inside the outputs
                 // checked above), and reads no bias.
-                unsafe { kernel.launch([blocks, 1, 1], [32 * WARPS_PER_BLOCK as u32, 1, 1], &mut arguments) }?;
+                unsafe { kernel.launch([blocks, 1, 1], [32 * FAST_WARPS as u32, 1, 1], &mut arguments) }?;
             } else {
                 self.launch_mma(weights, first_row, rows, packed, y, Place::by_rows(first_output, n))?;
             }
@@ -769,7 +777,7 @@ impl Gpu {
                 Packing::Q8_0 => &self.packers.q8_0,
                 Packing::Q8K => &self.packers.q8_k,
             };
-            let grid = u32::try_from(blocks.div_ceil(WARPS_PER_BLOCK))
+            let grid = u32::try_from(blocks.div_ceil(FAST_WARPS))
                 .map_err(|_| Error::Unsupported { detail: "too many blocks to pack".into() })?;
             let out = buffer.buffer_mut();
             out.check_range(d_at, 4 * blocks)?;
@@ -783,7 +791,7 @@ impl Gpu {
             // per block: it reads blocks * block floats of x from x_at (inside, checked above), writes as many
             // bytes of `out` from 0 and `blocks` floats from byte d_at (inside, checked above; d_at is past
             // the values and 16-byte aligned).
-            unsafe { kernel.launch([grid, 1, 1], [32 * WARPS_PER_BLOCK as u32, 1, 1], &mut arguments) }?;
+            unsafe { kernel.launch([grid, 1, 1], [32 * FAST_WARPS as u32, 1, 1], &mut arguments) }?;
         }
         Ok(Packed { buffer, packing, n, cols, d_at })
     }
@@ -822,7 +830,7 @@ impl Gpu {
                 Packing::Q8_0 => &self.ops.swiglu_pack_q8_0,
                 Packing::Q8K => &self.ops.swiglu_pack_q8_k,
             };
-            let grid = u32::try_from(blocks.div_ceil(WARPS_PER_BLOCK))
+            let grid = u32::try_from(blocks.div_ceil(FAST_WARPS))
                 .map_err(|_| Error::Unsupported { detail: "too many blocks to pack".into() })?;
             let out = buffer.buffer_mut();
             out.check_range(d_at, 4 * blocks)?;
@@ -837,7 +845,7 @@ impl Gpu {
             // u64 blocks), a warp per block: it reads blocks * block floats of g and u from their starts (inside,
             // checked above), writes as many bytes of `out` from 0 and `blocks` floats from byte d_at (inside,
             // checked above; d_at is past the values and 16-byte aligned).
-            unsafe { kernel.launch([grid, 1, 1], [32 * WARPS_PER_BLOCK as u32, 1, 1], &mut arguments) }?;
+            unsafe { kernel.launch([grid, 1, 1], [32 * FAST_WARPS as u32, 1, 1], &mut arguments) }?;
         }
         Ok(Packed { buffer, packing, n, cols, d_at })
     }
@@ -954,7 +962,7 @@ impl Gpu {
             KernelArg::U32(u32::from(scales.is_some())),
             KernelArg::U32(u32::from(affine)),
         ];
-        let blocks = u32::try_from(rows.div_ceil(WARPS_PER_BLOCK)).map_err(|_| unsupported("too many rows".into()))?;
+        let blocks = u32::try_from(rows.div_ceil(FAST_WARPS)).map_err(|_| unsupported("too many rows".into()))?;
         let slots_u32 = u32::try_from(slots).map_err(|_| unsupported("too many slots".into()))?;
         // SAFETY: linear_fast_moe_<format>(const u8* w, u64 expert_rows, u64 row_bytes, const u32* ids, const
         // signed char* qs, const float* dq, u64 q_step, u64 d_step, float* y, u64 y_step, u32 cols, u32 rows,
@@ -963,7 +971,7 @@ impl Gpu {
         // inside the matrix when every id is below n_expert (the caller's ids come from `moe_route`; n_expert *
         // expert_rows rows fit and row_offset + rows <= expert_rows, checked above), packed row s (per_slot, packed.n >= slots) or 0 with its scales, writes rows floats of dst
         // from dst_at + s * rows (inside, checked above), and reads scales[ids[s]] only when has_scales.
-        unsafe { kernel.launch([blocks, slots_u32, 1], [32 * WARPS_PER_BLOCK as u32, 1, 1], &mut arguments) }?;
+        unsafe { kernel.launch([blocks, slots_u32, 1], [32 * FAST_WARPS as u32, 1, 1], &mut arguments) }?;
         Ok(())
     }
 
@@ -1029,7 +1037,7 @@ impl Gpu {
             KernelArg::U32(u32::from(bias.is_some())),
             KernelArg::F32(scale),
         ];
-        let blocks = u32::try_from(rows.div_ceil(WARPS_PER_BLOCK)).map_err(|_| unsupported("too many rows".into()))?;
+        let blocks = u32::try_from(rows.div_ceil(FAST_WARPS)).map_err(|_| unsupported("too many rows".into()))?;
         // SAFETY: linear_fast_<format>(const u8* w, u64 first_row, u64 row_bytes, const signed char* qs,
         // const float* dq, float* y, u32 cols, u32 rows, u32 n, u64 first_output, const float* bias, u32
         // affine, u32 has_bias, float scale) with n = 1, blocks of whole warps, a warp per row: it reads rows first_row ..
@@ -1039,7 +1047,7 @@ impl Gpu {
         // reads bias[first_row + r] only with has_bias (asserted above). Word loads: the packed values
         // start a GPU allocation and blocks are whole words; Q4_K blocks are 144 bytes from an
         // allocation's start, Q8_0 and Q4_0 blocks are read in 2-byte halves.
-        unsafe { kernel.launch([blocks, 1, 1], [32 * WARPS_PER_BLOCK as u32, 1, 1], &mut arguments) }?;
+        unsafe { kernel.launch([blocks, 1, 1], [32 * FAST_WARPS as u32, 1, 1], &mut arguments) }?;
         Ok(())
     }
 
@@ -1060,7 +1068,7 @@ impl Gpu {
             return Ok(false);
         }
         let widest = parts.iter().map(|p| p.rows).max().unwrap_or(0);
-        let blocks = super::ops::u32_of(widest.div_ceil(WARPS_PER_BLOCK))?;
+        let blocks = super::ops::u32_of(widest.div_ceil(FAST_WARPS))?;
         let count = parts.len() as u32;
         let (row_bytes, cols) = (w.row_bytes as u64, super::ops::u32_of(w.cols)?);
         let input = packed.buffer.buffer();
@@ -1077,7 +1085,7 @@ impl Gpu {
         // blocks of whole warps and a warp per row of the widest part; the packed input is one row of `cols`
         // values (checked above) and each part's ranges are checked in `OnePart::arguments`; word loads as in
         // `product_fast_into`.
-        unsafe { kernel.launch([blocks, count, 1], [32 * WARPS_PER_BLOCK as u32, 1, 1], &mut arguments) }?;
+        unsafe { kernel.launch([blocks, count, 1], [32 * FAST_WARPS as u32, 1, 1], &mut arguments) }?;
         Ok(true)
     }
 }

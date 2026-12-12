@@ -136,10 +136,14 @@ fn linear_ptx(name: &str) -> Option<&'static str> {
 
 /// The headers the kernel sources include by name (`kernels/*.cuh`), each with its text: the definitions of the math
 /// functions, half precision and the sums as tensmath defines them (`defined.cuh`), and ggml's lookup tables with
-/// the decoders of the IQ formats (`iq.cuh`). A library built on this one compiles its own kernels with them, so
-/// that its sums and functions are these, and counts them in the hash its compiled kernels record.
-pub const HEADERS: [(&str, &str); 2] =
-    [("defined.cuh", include_str!("../kernels/defined.cuh")), ("iq.cuh", include_str!("../kernels/iq.cuh"))];
+/// the decoders of the IQ formats (`iq.cuh`), and the markers of dependent launches (`griddep.cuh`, which
+/// `defined.cuh` includes). A library built on this one compiles its own kernels with them, so that its sums and
+/// functions are these, and counts them in the hash its compiled kernels record. In name order.
+pub const HEADERS: [(&str, &str); 3] = [
+    ("defined.cuh", include_str!("../kernels/defined.cuh")),
+    ("griddep.cuh", include_str!("../kernels/griddep.cuh")),
+    ("iq.cuh", include_str!("../kernels/iq.cuh")),
+];
 
 /// The fast mode's tensor-core products of the format `name` (`kernels/mma/<name>.ptx`, from `kernels/mma.cu`), for
 /// the formats that have them, compiled for compute_80: loaded where the driver accepts them (RTX 30 series and
@@ -2199,12 +2203,11 @@ pub(crate) mod tests {
             }
         }
         // The hash covers the source and then the headers in name order (tools/build_cuda_kernels.sh).
-        let headers: [&[u8]; 2] = [include_bytes!("../kernels/defined.cuh"), include_bytes!("../kernels/iq.cuh")];
         for (source, ptx, name) in &pairs {
             let mut hasher = Sha256::new();
             hasher.update(source);
-            for header in headers {
-                hasher.update(header);
+            for (_, header) in HEADERS {
+                hasher.update(header.as_bytes());
             }
             let hash: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
             assert_eq!(
