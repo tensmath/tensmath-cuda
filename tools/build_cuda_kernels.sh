@@ -23,17 +23,28 @@ set -eu
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 DIR=${1:-$HERE/../../toolkits}
-NVRTC=$DIR/cuda-12.0/lib/libnvrtc.so.12
-if [ ! -f "$NVRTC" ]; then
-    echo "no CUDA runtime compiler at $NVRTC; run tools/setup_cuda_compiler.sh first" >&2
-    exit 1
-fi
+# fp4.cu (compute_120a) needs CUDA 12.8's compiler, the first to know that architecture; every other file CUDA 12.0's
+# (tools/setup_cuda_compiler.sh says why).
+for v in 12.0 12.8; do
+    if [ ! -f "$DIR/cuda-$v/lib/libnvrtc.so.12" ]; then
+        echo "no CUDA $v runtime compiler in $DIR/cuda-$v; run tools/setup_cuda_compiler.sh first" >&2
+        exit 1
+    fi
+done
+nvrtc_of() {
+    case "$(basename "$1")" in
+        fp4.cu) echo "$DIR/cuda-12.8/lib/libnvrtc.so.12" ;;
+        *) echo "$DIR/cuda-12.0/lib/libnvrtc.so.12" ;;
+    esac
+}
 
 # Every kernel file is compiled for compute_75 (RTX 20 series on), except mma.cu and bf16.cu, whose tensor-core
-# instructions need compute_80, and exact.cu, whose asynchronous copies (cp.async) do; the library loads those
-# modules only where the driver accepts them.
+# instructions need compute_80, exact.cu, whose asynchronous copies (cp.async) do, and fp4.cu, whose block-scaled FP4
+# instruction needs compute_120a (code for compute capability 12.0 alone); the library loads those modules only where
+# the driver accepts them.
 arch_of() {
     case "$(basename "$1")" in
+        fp4.cu) echo compute_120a ;;
         mma.cu | bf16.cu | exact.cu) echo compute_80 ;;
         *) echo compute_75 ;;
     esac
@@ -48,9 +59,10 @@ compile() {
     ptx=$2
     made_from=$3
     shift 3
-    # NVRTC loads its builtins library (libnvrtc-builtins.so.12.0) from the library path.
-    LD_LIBRARY_PATH="$(dirname "$NVRTC")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-        python3 -I "$HERE/compile_ptx.py" "$NVRTC" "$source" "$ptx.body" \
+    # NVRTC loads its builtins library (libnvrtc-builtins.so.12.x) from the library path.
+    nvrtc=$(nvrtc_of "$source")
+    LD_LIBRARY_PATH="$(dirname "$nvrtc")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        python3 -I "$HERE/compile_ptx.py" "$nvrtc" "$source" "$ptx.body" \
         --gpu-architecture="$(arch_of "$source")" --fmad=false -default-device "$@"
     {
         # The hash covers the headers too (in name order), which every source may include.

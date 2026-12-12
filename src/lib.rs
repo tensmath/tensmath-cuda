@@ -100,11 +100,13 @@ use tensmath::DTypeId;
 use tensmath::linear::Precision;
 
 mod fast;
+mod fp4;
 mod ops;
 
 pub use fast::Rewrite;
 pub use fast::launch_products_fast;
 pub use fast::{FAST_TOKENS, Packed, Packing, TILES_FROM_TOKENS};
+pub use fp4::PackedFp4;
 pub use ops::GpuVec;
 #[doc(hidden)]
 pub use ops::{BLOCK, OpsKernels, grid, need, u32_of};
@@ -151,7 +153,7 @@ pub const HEADERS: [(&str, &str); 3] = [
 fn mma_ptx(name: &str) -> Option<&'static str> {
     (ptx_by_name!("mma":
         "q4_0", "q5_0", "q8_0", "q4_k", "q5_k", "q6_k", "q3_k", "iq4_xs", "iq4_nl", "q2_k", "iq2_xxs", "iq2_xs",
-        "iq2_s", "iq3_xxs", "iq3_s", "iq1_s", "iq1_m", "tq1_0", "tq2_0", "mxfp4"
+        "iq2_s", "iq3_xxs", "iq3_s", "iq1_s", "iq1_m", "tq1_0", "tq2_0", "mxfp4", "nvfp4"
     ))(name)
 }
 
@@ -674,6 +676,8 @@ pub struct Gpu {
     bf16_mma: Option<Function>,
     /// `pack_bf16` of the same file: the input of `bf16_mma`.
     bf16_pack: Option<Function>,
+    /// The 4-bit products of NVFP4 weights (`fp4.cu`), on a GPU of compute capability 12.x that took them.
+    fp4: Option<fp4::Fp4Kernels>,
     /// The compute capability, (major, minor): llama.cpp takes its chunked gated delta rule on some only
     /// (`Gpu::gated_delta`).
     pub capability: Option<(u32, u32)>,
@@ -753,6 +757,7 @@ impl Gpu {
         let packers = fast::Packers::load(&module)?;
         let multiprocessors = device.info().multiprocessors.unwrap_or(1).max(1) as usize;
         let capability = device.info().compute_capability;
+        let fp4 = fp4::Fp4Kernels::load(|| device.load_module(fp4::FP4_PTX), capability);
         let kernels =
             FormatTable { device: device.clone(), loaded: Default::default(), mma_refused: Default::default() };
         let gpu = Arc::new(Gpu {
@@ -770,6 +775,7 @@ impl Gpu {
             exact,
             bf16_mma,
             bf16_pack,
+            fp4,
             capability,
             extensions: Extensions::default(),
         });
@@ -2190,6 +2196,7 @@ pub(crate) mod tests {
             (linear, COMMON_PTX, "linear/common".into()),
             (include_bytes!("../kernels/exact.cu"), EXACT_PTX, "exact".into()),
             (include_bytes!("../kernels/bf16.cu"), BF16_PTX, "bf16".into()),
+            (include_bytes!("../kernels/fp4.cu"), fp4::FP4_PTX, "fp4".into()),
             (include_bytes!("../kernels/ops.cu"), ops::OPS_PTX, "ops".into()),
         ];
         for (_, name) in FORMATS {
@@ -2922,6 +2929,7 @@ pub(crate) mod tests {
             DTypeId::GgmlQ5K,
             DTypeId::GgmlQ6K,
             DTypeId::GgmlMxfp4,
+            DTypeId::GgmlNvfp4,
             DTypeId::GgmlQ3K,
             DTypeId::GgmlIq4Nl,
             DTypeId::GgmlIq4Xs,
@@ -3232,6 +3240,7 @@ pub(crate) mod tests {
                 DTypeId::GgmlQ5K,
                 DTypeId::GgmlQ6K,
                 DTypeId::GgmlMxfp4,
+                DTypeId::GgmlNvfp4,
                 DTypeId::GgmlQ3K,
                 DTypeId::GgmlIq4Nl,
                 DTypeId::GgmlIq4Xs,
@@ -3302,6 +3311,7 @@ pub(crate) mod tests {
                 DTypeId::GgmlQ5K,
                 DTypeId::GgmlQ6K,
                 DTypeId::GgmlMxfp4,
+                DTypeId::GgmlNvfp4,
                 DTypeId::GgmlQ3K,
                 DTypeId::GgmlIq4Nl,
                 DTypeId::GgmlIq4Xs,
@@ -3556,6 +3566,7 @@ pub(crate) mod tests {
             DTypeId::GgmlQ5K,
             DTypeId::GgmlQ6K,
             DTypeId::GgmlMxfp4,
+            DTypeId::GgmlNvfp4,
             DTypeId::GgmlQ3K,
             DTypeId::GgmlIq4Nl,
             DTypeId::GgmlIq4Xs,
@@ -3657,6 +3668,7 @@ pub(crate) mod tests {
             DTypeId::GgmlQ5K,
             DTypeId::GgmlQ6K,
             DTypeId::GgmlMxfp4,
+            DTypeId::GgmlNvfp4,
             DTypeId::GgmlQ3K,
             DTypeId::GgmlIq4Nl,
             DTypeId::GgmlIq4Xs,
@@ -3872,6 +3884,7 @@ pub(crate) mod tests {
             DTypeId::GgmlQ5K,
             DTypeId::GgmlQ6K,
             DTypeId::GgmlMxfp4,
+            DTypeId::GgmlNvfp4,
             DTypeId::GgmlQ3K,
             DTypeId::GgmlIq4Nl,
             DTypeId::GgmlIq4Xs,

@@ -2597,6 +2597,43 @@ static __device__ __forceinline__ void fast_mxfp4(FAST_ARGS) {
 }
 FAST_ENTRIES(mxfp4)
 
+// NVFP4 x Q8_0 (NVFP4's packing is Q8_0): a lane per block of 64 (36 bytes, nine words: the four UE4M3 scale bytes,
+// then eight bytes for each sub-block of 16, whose low nibbles are its values 0..8 and high nibbles 8..16). Each
+// sub-block s: dw * da * (sum of w * a), dw ue4m3_half(d[s]), w the code's KVALUES_FP4 value, da the scale of the
+// packed block of 32 that holds it (2 blk + s / 2).
+template <u32 TOK>
+static __device__ __forceinline__ void fast_nvfp4(FAST_ARGS) {
+    FAST_ROW
+    for (u32 blk = lane; blk < cols / 64; blk += 32) {
+        const u32* b = (const u32*)(row + 36ull * blk);
+        u32 scales = __ldcs(b);
+        int lo[8], hi[8];
+        float dw[4];
+#pragma unroll
+        for (u32 s = 0; s < 4; s++) {
+            u32 x0 = __ldcs(b + 1 + 2 * s), x1 = __ldcs(b + 2 + 2 * s);
+            lo[2 * s] = (int)mxfp4_bytes(x0 & 0x0F0F0F0Fu);
+            lo[2 * s + 1] = (int)mxfp4_bytes(x1 & 0x0F0F0F0Fu);
+            hi[2 * s] = (int)mxfp4_bytes((x0 >> 4) & 0x0F0F0F0Fu);
+            hi[2 * s + 1] = (int)mxfp4_bytes((x1 >> 4) & 0x0F0F0F0Fu);
+            dw[s] = ue4m3_half((scales >> (8 * s)) & 255u);
+        }
+        FOR_TOKENS(32)
+            const int* a = (const int*)(qt + 64ull * blk);
+#pragma unroll
+            for (u32 s = 0; s < 4; s++) {
+                int i = dp4a(lo[2 * s], a[4 * s], 0);
+                i = dp4a(lo[2 * s + 1], a[4 * s + 1], i);
+                i = dp4a(hi[2 * s], a[4 * s + 2], i);
+                i = dp4a(hi[2 * s + 1], a[4 * s + 3], i);
+                acc[t] += dw[s] * dt[2 * blk + s / 2] * (float)i;
+            }
+        }
+    }
+    FAST_END
+}
+FAST_ENTRIES(nvfp4)
+
 // ---- one token, four running sums to a thread -------------------------------------------------------
 //
 // linear_quad_moe_<format>, linear_octo_moe_<format>(the arguments of linear_one_moe_<format>)

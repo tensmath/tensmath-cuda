@@ -1,5 +1,29 @@
 # Changes
 
+## 0.2.6
+
+- 4-bit products for NVFP4 weights on GPUs of compute capability 12.x (RTX 50 series), a precision of its own beside
+  the exact and fast products (`fp4`): `Gpu::pack_nvfp4` packs activations to NVFP4 (a float scale per row, a UE4M3
+  scale per 16 values chosen by the least squared error among five, E2M1 values; correctly rounded, so the same
+  bytes on every such GPU) and `Gpu::product_fp4_laid` multiplies them with the weights as stored on the block-scaled
+  FP4 tensor-core instruction, 138 to 160 TOPS on an RTX 5060 Ti against 40 to 46 for the 8-bit products of the same
+  weights. Not reproducible bit for bit (the instruction's internal order is not documented); its results are within
+  8e-8 of the largest output of the packed values' own product. `kernels/fp4.cu` is compiled for compute_120a with CUDA
+  12.8's runtime compiler (`tools/setup_cuda_compiler.sh` now fetches it beside 12.0's) and loaded only on such GPUs.
+- NVFP4 in the fast mode: `linear_fast_<format>` for 1 to 15 tokens (a lane per block of 64, each sub-block of 16
+  summed with dp4a) and `linear_mma_nvfp4` (with its wide and experts' kernels) from 16 on, two 16-column tensor-core
+  products per 32 columns with a float step each, giving tensmath's CPU bits. NVFP4's fast products took the exact
+  kernels on packed and decoded activations before. Needs tensmath 0.1.2 (NVFP4's integer products).
+- Faster norms for one token (generating): each norm asks for its weights in L2 before it waits for the kernel before
+  it, and its last pass reads four values a thread before it uses them (`rms_norm_two` and `rms_norm_pair_add` read
+  one at a time, each from memory). `rms_norm_two` 10.5 -> 4.6 us, `rms_norm_pair_add` 14.1 -> 8.2, `rms_norm` 5.2 ->
+  4.1 on an RTX 5060 Ti; generation of gemma-4-26B-A4B 5.6% faster, gemma-4-E2B 2.1%. The same values.
+  `rms_norm_two` and `rms_norm_pair_add` are also launched as dependent launches now.
+- The buffer pool (`BufferPool`), when its cache is full, gives back its largest cached buffers to keep the one just
+  returned, instead of freeing that one. After a long prompt had filled the cache with its own sizes, each generated
+  token's buffers were allocated and freed every step, and each free waits for the GPU. Generation after 8,000 tokens:
+  Spark-X2.5-4B 7% faster, gpt-oss-20b 5%, gemma-4-26B-A4B 2%; shorter contexts and prompts unchanged.
+
 ## 0.2.5
 
 - Faster products of a few hundred tokens for Q6_K, Q3_K and Q8_0 weights: their narrow tensor-core kernels

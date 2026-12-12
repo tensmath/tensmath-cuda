@@ -177,6 +177,13 @@ static __device__ float warp_dot(const float* a, const float* b, u32 n, u32 lane
     return __shfl_sync(0xffffffffu, s, 0);
 }
 
+// Asks for the `n` floats from `w` in L2 (a thread a 128-byte line), without waiting: a norm's weights, which no
+// kernel writes, so a norm asks for them before it waits for the kernel before it (grid_start). A one-token norm read
+// them in its last pass, from memory, once a pass round: 5 to 14 us a launch where the rest takes about 2.
+static __device__ __forceinline__ void prefetch_vector(const float* w, u32 n) {
+    for (u32 i = 32 * threadIdx.x; i < n; i += 32 * blockDim.x) asm volatile("prefetch.global.L2 [%0];" ::"l"(w + i));
+}
+
 // tensmath::ops::rms_norm of one row of `width` values: out = row * (1 / sqrt(dot(row, row) / width + eps)) * w.
 // `row` and `out` may be the same: every value is read before any is written. Called by a whole block
 // of threads; its first warp computes the sum.

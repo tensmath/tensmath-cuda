@@ -13,6 +13,8 @@ products with rows of activations are computed there, as are the operations on r
   every GPU it supports (below).
 - **Fast products:** tensmath's fast mode (llama.cpp's packed 8-bit activations and integer products per block);
   from 16 tokens on they run on the tensor cores (RTX 30 series and later) and give tensmath's bits there too.
+- **4-bit products (RTX 50 series):** NVFP4 weights with activations packed to NVFP4, on the 4-bit tensor cores, about
+  three times as fast as the 8-bit products; a precision of its own, not reproducible bit for bit (the `fp4` module).
 - **Operations on rows:** RMS norms, RoPE, the gated activations, soft cap, sums and scales, the Hadamard rotation,
   each the bits of tensmath's function.
 - **No CUDA toolkit:** the kernels are in the repository compiled to PTX, which the NVIDIA driver compiles for the

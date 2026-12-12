@@ -45,10 +45,29 @@ extern "C" __global__ void rms_norm_parts(float* x0, const float* w0, u32 rows0,
 }
 extern "C" __global__ void rms_norm_two(const float* x, float* y1, const float* w1, float* y2, const float* w2,
                                         u32 width, float eps) {
+    prefetch_vector(w1, width);
+    prefetch_vector(w2, width);
+    grid_start();
     u64 offset = (u64)blockIdx.x * width;
     const float* row = x + offset;
     float scale = rms_scale(row, width, eps);
-    for (u32 i = threadIdx.x; i < width; i += blockDim.x) {
+    // Four values a thread at a time, read before they are used; the same operations.
+    u32 i = threadIdx.x;
+    for (; i + 3 * blockDim.x < width; i += 4 * blockDim.x) {
+        float r[4], v1[4], v2[4];
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            r[j] = row[i + j * blockDim.x];
+            v1[j] = w1[i + j * blockDim.x];
+            v2[j] = w2[i + j * blockDim.x];
+        }
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            y1[offset + i + j * blockDim.x] = r[j] * scale * v1[j];
+            y2[offset + i + j * blockDim.x] = r[j] * scale * v2[j];
+        }
+    }
+    for (; i < width; i += blockDim.x) {
         float r = row[i];
         y1[offset + i] = r * scale * w1[i];
         y2[offset + i] = r * scale * w2[i];
@@ -56,19 +75,49 @@ extern "C" __global__ void rms_norm_two(const float* x, float* y1, const float* 
 }
 extern "C" __global__ void rms_norm_pair_add(float* o, const float* m, const float* w1, const float* w2,
                                              const float* w3, u32 has_post, u32 width, float eps) {
+    prefetch_vector(w1, width);
+    prefetch_vector(w2, width);
+    if (has_post) prefetch_vector(w3, width);
+    grid_start();
     u64 offset = (u64)blockIdx.x * width;
     float* a = o + offset;
     const float* b = m + offset;
     float sa = rms_scale(a, width, eps), sb = rms_scale(b, width, eps);
-    for (u32 i = threadIdx.x; i < width; i += blockDim.x) a[i] = (a[i] * sa * w1[i]) + (b[i] * sb * w2[i]);
+    // Four values a thread at a time, read before they are used; the same operations.
+    u32 i = threadIdx.x;
+    for (; i + 3 * blockDim.x < width; i += 4 * blockDim.x) {
+        float x[4], y[4], v1[4], v2[4];
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            x[j] = a[i + j * blockDim.x];
+            y[j] = b[i + j * blockDim.x];
+            v1[j] = w1[i + j * blockDim.x];
+            v2[j] = w2[i + j * blockDim.x];
+        }
+#pragma unroll
+        for (int j = 0; j < 4; j++) a[i + j * blockDim.x] = (x[j] * sa * v1[j]) + (y[j] * sb * v2[j]);
+    }
+    for (; i < width; i += blockDim.x) a[i] = (a[i] * sa * w1[i]) + (b[i] * sb * w2[i]);
     if (!has_post) return;
     __syncthreads();
     float sc = rms_scale(a, width, eps);
-    for (u32 i = threadIdx.x; i < width; i += blockDim.x) a[i] = a[i] * sc * w3[i];
+    i = threadIdx.x;
+    for (; i + 3 * blockDim.x < width; i += 4 * blockDim.x) {
+        float x[4], v[4];
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            x[j] = a[i + j * blockDim.x];
+            v[j] = w3[i + j * blockDim.x];
+        }
+#pragma unroll
+        for (int j = 0; j < 4; j++) a[i + j * blockDim.x] = x[j] * sc * v[j];
+    }
+    for (; i < width; i += blockDim.x) a[i] = a[i] * sc * w3[i];
 }
 
 // rms_norm of row blockIdx.x of x into the same row of y. One block per row.
 extern "C" __global__ void rms_norm(const float* x, float* y, const float* w, u32 width, float eps) {
+    prefetch_vector(w, width);
     grid_start();
     u64 offset = (u64)blockIdx.x * width;
     rms_norm_row(x + offset, y + offset, w, width, eps);
@@ -85,6 +134,7 @@ extern "C" __global__ void rms_norm_groups(const float* x, float* y, const float
 
 // rms_norm of row blockIdx.x of x, in place. One block per row.
 extern "C" __global__ void rms_norm_in_place(float* x, const float* w, u32 width, float eps) {
+    prefetch_vector(w, width);
     grid_start();
     float* row = x + (u64)blockIdx.x * width;
     rms_norm_row(row, row, w, width, eps);
@@ -194,6 +244,7 @@ extern "C" __global__ void add(float* x, const float* y, u64 count) {
 // `add` and then `rms_norm` of the sum into h, one block per row: the residual connection and the next
 // norm, which always follow each other, in one launch. The same operations in the same order.
 extern "C" __global__ void add_rms_norm(float* x, const float* y, float* h, const float* w, u32 width, float eps) {
+    prefetch_vector(w, width);
     grid_start();
     u64 offset = (u64)blockIdx.x * width;
     // Four values a thread at a time, read before they are used (see warp_dot); the same additions.

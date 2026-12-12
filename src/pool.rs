@@ -213,14 +213,32 @@ impl Drop for PooledBuffer {
         let class = buffer.len();
         let mut state = self.pool.lock();
         state.stats.in_use_bytes -= class;
-        if state.stats.cached_bytes + class <= self.pool.max_cached_bytes {
-            state.stats.cached_bytes += class;
-            state.free.entry(class).or_default().push(buffer);
-        } else {
-            // The cache is full: release the lock first, then let `buffer` drop, freeing the memory.
+        if class > self.pool.max_cached_bytes {
+            // Larger than the whole cache: release the lock first, then let `buffer` drop, freeing the memory.
             drop(state);
             drop(buffer);
+            return;
         }
+        // The cache full: the largest cached buffers go back to the device to make room, and this one is kept. A
+        // buffer just used is the likeliest to be asked for again; dropping it instead made a phase that misses (the
+        // buffers of one generated token, after a long prompt had filled the cache with its own sizes) allocate and
+        // free on every step, and each free waits for the GPU (Spark-X2.5-4B after 8,000 tokens: about
+        // 14 frees a token, a GPU idle 1.2 ms of each 9.5).
+        let mut evicted = Vec::new();
+        while state.stats.cached_bytes + class > self.pool.max_cached_bytes {
+            let Some((&largest, list)) = state.free.iter_mut().next_back() else { break };
+            let Some(old) = list.pop() else { break };
+            if list.is_empty() {
+                state.free.remove(&largest);
+            }
+            state.stats.cached_bytes -= largest;
+            evicted.push(old);
+        }
+        state.stats.cached_bytes += class;
+        state.free.entry(class).or_default().push(buffer);
+        // Release the lock first, then free the evicted buffers.
+        drop(state);
+        drop(evicted);
     }
 }
 
@@ -272,6 +290,26 @@ mod tests {
         assert_eq!(pool.stats().cached_bytes, 1024);
         pool.trim();
         assert_eq!(pool.stats().cached_bytes, 0);
+    }
+
+    /// A full cache makes room for the buffer just returned by giving back its largest buffers: after a phase that
+    /// filled it with large buffers, the small ones of the next phase are still kept and reused.
+    #[test]
+    fn a_full_cache_gives_back_its_largest_buffers() {
+        let Some(gpu) = gpu() else { return };
+        let pool = BufferPool::new(gpu, 8192);
+        let big = pool.take(8192).unwrap();
+        drop(big);
+        assert_eq!(pool.stats().cached_bytes, 8192);
+        let small = pool.take(1000).unwrap();
+        drop(small);
+        assert_eq!(pool.stats().cached_bytes, 1024, "the large buffer went back, the small one stayed");
+        let again = pool.take(1000).unwrap();
+        assert_eq!((pool.stats().hits, pool.stats().misses), (1, 2));
+        drop(again);
+        // A buffer larger than the whole cache is not kept.
+        drop(pool.take(16384).unwrap());
+        assert_eq!(pool.stats().cached_bytes, 1024);
     }
 
     #[test]

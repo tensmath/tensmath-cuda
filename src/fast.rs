@@ -11,7 +11,7 @@
 //!   x (f32, on the GPU) --pack_q8_0 / pack_q8_k--> Packed (int8 values, one scale per block)
 //!                                                     |  read by every product of x with weights
 //!   weights (Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K,  -----+-> linear_fast_<format>, linear_mma_<format> -> y
-//!            MXFP4, Q2_K, Q3_K, the IQ and TQ formats)
+//!            MXFP4, NVFP4, Q2_K, Q3_K, the IQ and TQ formats)
 //! ```
 //!
 //! Every product of the fast mode goes through here: [`launch_products_fast`] for a group of products
@@ -107,9 +107,12 @@ pub use tensmath::packing::Packing;
 /// The packing the fast product of `dtype` reads, for the formats that have a fast kernel.
 pub(super) fn packing_for(dtype: DTypeId) -> Option<Packing> {
     match dtype {
-        DTypeId::GgmlQ4_0 | DTypeId::GgmlQ5_0 | DTypeId::GgmlQ8_0 | DTypeId::GgmlMxfp4 | DTypeId::GgmlIq4Nl => {
-            Some(Packing::Q8_0)
-        }
+        DTypeId::GgmlQ4_0
+        | DTypeId::GgmlQ5_0
+        | DTypeId::GgmlQ8_0
+        | DTypeId::GgmlMxfp4
+        | DTypeId::GgmlNvfp4
+        | DTypeId::GgmlIq4Nl => Some(Packing::Q8_0),
         DTypeId::GgmlQ4K
         | DTypeId::GgmlQ5K
         | DTypeId::GgmlQ6K
