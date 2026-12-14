@@ -1,5 +1,10 @@
 # Changes
 
+## 0.2.8
+
+- `compiling()`: whether the driver is compiling kernel code now, and the time spent compiling so far in the
+  process, so that a program can say why it waits the first time it meets a GPU (or after a driver update).
+
 ## 0.2.7
 
 - 4-bit products for MXFP4 weights on compute capability 12.x beside NVFP4's: `Gpu::pack_fp4` packs activations

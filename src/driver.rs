@@ -423,6 +423,8 @@ impl Device {
         let text = CString::new(ptx.as_ref())
             .map_err(|_| Error::Unsupported { detail: "kernel code (PTX) must not contain a NUL byte".to_string() })?;
         self.shared.current()?;
+        // Counted for [`compiling`] until the driver has answered.
+        let _compiling = CompileGuard::start();
         let mut handle: CuHandle = std::ptr::null_mut();
         // SAFETY: `text` is a NUL-terminated buffer that lives across the call, which is what
         // cuModuleLoadData reads; it writes one module handle. The context is current.
@@ -608,6 +610,62 @@ pub fn list() -> Vec<GpuInfo> {
         return Vec::new();
     }
     (0..count.max(0) as u32).filter_map(|ordinal| Device::open(ordinal).ok()).map(|device| device.info()).collect()
+}
+
+/// How the driver's compiling of kernel code is going in this process ([`compiling`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Compiling {
+    /// Whether a compile ([`Device::load_module`]) is under way now.
+    pub under_way: bool,
+    /// The time spent compiling so far in this process, the compile under way included.
+    pub total: std::time::Duration,
+}
+
+/// The compiles under way, since when the first of them has run, and the time of those that have ended.
+struct CompileClock {
+    under_way: usize,
+    since: Option<std::time::Instant>,
+    ended: std::time::Duration,
+}
+
+static COMPILE_CLOCK: Mutex<CompileClock> =
+    Mutex::new(CompileClock { under_way: 0, since: None, ended: std::time::Duration::ZERO });
+
+/// Counts one compile on [`COMPILE_CLOCK`] from its start until it is dropped.
+struct CompileGuard;
+
+impl CompileGuard {
+    fn start() -> CompileGuard {
+        let mut clock = COMPILE_CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if clock.under_way == 0 {
+            clock.since = Some(std::time::Instant::now());
+        }
+        clock.under_way += 1;
+        CompileGuard
+    }
+}
+
+impl Drop for CompileGuard {
+    fn drop(&mut self) {
+        let mut clock = COMPILE_CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clock.under_way -= 1;
+        if clock.under_way == 0
+            && let Some(since) = clock.since.take()
+        {
+            clock.ended += since.elapsed();
+        }
+    }
+}
+
+/// How the driver's compiling of kernel code is going in this process: whether a compile is under way, and the time
+/// spent compiling so far. A program can tell its user why it is waiting: the driver compiles a module for the GPU the
+/// first time it meets it (on a GPU new to this user, or after a driver update), which can take tens of seconds over
+/// all of a model's formats, and keeps the result, so later runs take milliseconds. Overlapping compiles (on several
+/// threads or GPUs) count once, as the time any was under way.
+pub fn compiling() -> Compiling {
+    let clock = COMPILE_CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let current = clock.since.map_or(std::time::Duration::ZERO, |since| since.elapsed());
+    Compiling { under_way: clock.under_way > 0, total: clock.ended + current }
 }
 
 /// Why no GPU can be used, if that is so: the driver library is missing, or did not start. `None` when the
@@ -1475,5 +1533,26 @@ mod tests {
         let again = arena.allocate(100).unwrap();
         assert_eq!(arena.used_bytes(), ARENA_ALIGN);
         drop((again, arena));
+    }
+}
+
+#[cfg(test)]
+mod compile_clock_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A compile under way is seen, and its time is added to the total; other tests may compile meanwhile (on a
+    /// machine with a GPU), so only what holds whatever they do is checked.
+    #[test]
+    fn the_time_a_compile_takes_is_counted() {
+        let before = compiling();
+        {
+            let _compiling = CompileGuard::start();
+            std::thread::sleep(Duration::from_millis(30));
+            let during = compiling();
+            assert!(during.under_way);
+            assert!(during.total >= before.total + Duration::from_millis(30), "{before:?} {during:?}");
+        }
+        assert!(compiling().total >= before.total + Duration::from_millis(30));
     }
 }

@@ -93,7 +93,9 @@ mod error;
 pub mod pool;
 
 pub use budget::{Budget, Reservation};
-pub use driver::{Device, Event, Function, GpuBuffer, GpuInfo, HostRegistration, KernelArg, Module, Stream};
+pub use driver::{
+    Compiling, Device, Event, Function, GpuBuffer, GpuInfo, HostRegistration, KernelArg, Module, Stream, compiling,
+};
 pub use error::{Error, Result};
 use pool::{BufferPool, PooledBuffer};
 use tensmath::DTypeId;
