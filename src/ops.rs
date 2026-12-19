@@ -137,6 +137,8 @@ pub struct OpsKernels {
     pub swiglu_pack_q8_k: Function,
     /// `swiglu_pack_q8_0` of ops.cu.
     pub swiglu_pack_q8_0: Function,
+    /// `swiglu_pack_q8_1` of ops.cu.
+    pub swiglu_pack_q8_1: Function,
     /// `geglu` of ops.cu.
     pub geglu: Function,
     /// `rms_norm_parts` of ops.cu.
@@ -192,6 +194,7 @@ impl OpsKernels {
             swiglu: f("swiglu")?,
             swiglu_pack_q8_k: f("swiglu_pack_q8_k")?,
             swiglu_pack_q8_0: f("swiglu_pack_q8_0")?,
+            swiglu_pack_q8_1: f("swiglu_pack_q8_1")?,
             geglu: f("geglu")?,
             rms_norm_parts: f("rms_norm_parts")?,
             rms_norm_two: f("rms_norm_two")?,
@@ -1842,7 +1845,9 @@ pub(crate) mod tests {
         g[2 * cols + 3] = 4.0;
         g[2 * cols + 200] = 4.0;
         let (g_gpu, u_gpu) = (on_gpu(&gpu, &g), on_gpu(&gpu, &u));
-        for packing in [tensmath::packing::Packing::Q8K, tensmath::packing::Packing::Q8_0] {
+        for packing in
+            [tensmath::packing::Packing::Q8K, tensmath::packing::Packing::Q8_0, tensmath::packing::Packing::Q8_1]
+        {
             let mut gated = on_gpu(&gpu, &g);
             gpu.gate(&mut gated, 0, &u_gpu, 0, g.len(), None).unwrap();
             let want = gpu.pack(&gated, 0, n, cols, packing).unwrap().download(&gpu).unwrap();

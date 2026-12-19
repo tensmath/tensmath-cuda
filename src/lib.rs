@@ -155,7 +155,7 @@ pub const HEADERS: [(&str, &str); 3] = [
 fn mma_ptx(name: &str) -> Option<&'static str> {
     (ptx_by_name!("mma":
         "q4_0", "q5_0", "q8_0", "q4_k", "q5_k", "q6_k", "q3_k", "iq4_xs", "iq4_nl", "q2_k", "iq2_xxs", "iq2_xs",
-        "iq2_s", "iq3_xxs", "iq3_s", "iq1_s", "iq1_m", "tq1_0", "tq2_0", "mxfp4", "nvfp4"
+        "iq2_s", "iq3_xxs", "iq3_s", "iq1_s", "iq1_m", "tq1_0", "tq2_0", "mxfp4", "nvfp4", "q4_1", "q5_1"
     ))(name)
 }
 
@@ -1803,7 +1803,9 @@ fn activations_in_lanes(gpu: &Gpu, x: &GpuBuffer, at: usize, n: usize, cols: usi
     if cols.is_multiple_of(128) {
         return in_lane_order(gpu, kernels, x, at, n * cols);
     }
-    let mut out = gpu.scratch.take(4 * n * lanes_cols(cols))?;
+    // Through `Gpu::scratch`, which recovers from a full GPU (the held working memory, then the pools' kept buffers
+    // of other sizes): gemma-4-26B's routers (F32) ran out of memory here on a 16 GB card, 3,807-token prompts.
+    let mut out = gpu.scratch(n * lanes_cols(cols))?;
     decode_lanes_rows_into(kernels, x, at, n, cols, 4 * cols, 0.0, out.buffer_mut())?;
     Ok(out)
 }
@@ -1842,7 +1844,7 @@ pub fn launch_exact_laid(
 /// `count` values of `w` from byte `at` (whole rows of a multiple of 128 values), decoded by `kernels`'
 /// `decode_lanes_<format>` into new scratch memory in the order `linear_exact_f32` reads them.
 fn in_lane_order(gpu: &Gpu, kernels: &FormatKernels, w: &GpuBuffer, at: usize, count: usize) -> Result<PooledBuffer> {
-    let mut out = gpu.scratch.take(4 * count)?;
+    let mut out = gpu.scratch(count)?;
     decode_lanes_into(kernels, w, at, count, out.buffer_mut())?;
     Ok(out)
 }
@@ -1952,7 +1954,7 @@ fn launch_exact(
     let largest = (SLAB_MAX_VALUES / cols / tiles.rows).max(least);
     let per_slab = (least..=largest).min_by_key(|&t| (rounds(t), usize::MAX - t)).unwrap_or(largest);
     let slab_rows = (per_slab * tiles.rows).min(rows);
-    let mut slab = weights.gpu.scratch.take(4 * slab_rows * cols)?;
+    let mut slab = weights.gpu.scratch(slab_rows * cols)?;
     for s0 in (0..rows).step_by(slab_rows) {
         let m = slab_rows.min(rows - s0);
         let at = (first_row + s0) * weights.row_bytes;
@@ -2255,7 +2257,7 @@ pub(crate) mod tests {
                 }
             }
         }
-        assert_eq!(entries(COMMON_PTX), ["pack_q8_0", "pack_q8_k", "packed_values"]);
+        assert_eq!(entries(COMMON_PTX), ["pack_q8_0", "pack_q8_k", "pack_q8_1", "packed_values"]);
         let files = |dir: &str| -> Vec<String> {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("kernels").join(dir);
             let mut names: Vec<String> = std::fs::read_dir(path)
@@ -2742,7 +2744,7 @@ pub(crate) mod tests {
         x[640] = 9.75;
         let mut x_gpu = gpu.scratch.take(4 * x.len()).unwrap();
         gpu.device.upload(f32_bytes(&x), x_gpu.buffer_mut(), 0).unwrap();
-        for packing in [fast::Packing::Q8_0, fast::Packing::Q8K] {
+        for packing in [fast::Packing::Q8_0, fast::Packing::Q8K, fast::Packing::Q8_1] {
             let packed = gpu.pack(x_gpu.buffer(), 0, 2, 512, packing).unwrap();
             let (qs, d) = packed.download(&gpu).unwrap();
             let (want_qs, want_d): (Vec<i8>, Vec<f32>) = match packing {
@@ -2753,6 +2755,11 @@ pub(crate) mod tests {
                 fast::Packing::Q8K => {
                     let p = tensmath::packing::quantize_row_q8_k(&x);
                     (p.qs, p.d)
+                }
+                // The scales and sums in pairs.
+                fast::Packing::Q8_1 => {
+                    let p = tensmath::packing::quantize_row_q8_1(&x);
+                    (p.qs, p.d.iter().zip(&p.s).flat_map(|(&d, &s)| [d, s]).collect())
                 }
             };
             assert_eq!(qs, want_qs, "{packing:?} values");
@@ -2928,6 +2935,8 @@ pub(crate) mod tests {
         for (i, dtype) in [
             DTypeId::GgmlQ4_0,
             DTypeId::GgmlQ5_0,
+            DTypeId::GgmlQ4_1,
+            DTypeId::GgmlQ5_1,
             DTypeId::GgmlQ8_0,
             DTypeId::GgmlQ4K,
             DTypeId::GgmlQ5K,
@@ -2967,7 +2976,7 @@ pub(crate) mod tests {
             gpu.device.download(y.buffer(), 0, f32_bytes_mut(&mut got)).unwrap();
             // The packed row as values.
             let a: Vec<f64> = match packing {
-                fast::Packing::Q8_0 => {
+                fast::Packing::Q8_0 | fast::Packing::Q8_1 => {
                     let p = tensmath::packing::quantize_row_q8_0(&x);
                     p.qs.iter().enumerate().map(|(k, &q)| f64::from(p.d[k / 32]) * f64::from(q)).collect()
                 }
@@ -2976,10 +2985,22 @@ pub(crate) mod tests {
                     p.qs.iter().enumerate().map(|(k, &q)| f64::from(p.d[k / 256]) * f64::from(q)).collect()
                 }
             };
+            // Q4_1 and Q5_1: their minimums multiply Q8_1's f16 block sums, not the sums of the values; the CPU's
+            // product is their definition.
+            let cpu = tensmath::packing::PackedRows::pack(&x, 1, cols, packing);
             let (mut worst, mut exact_worst, mut largest) = (0.0f64, 0.0f64, 0.0f64);
             for r in 0..rows {
                 let wr = reference(dtype, &bytes[r * row_bytes..(r + 1) * row_bytes]);
-                let want: f64 = wr.iter().zip(&a).map(|(&w, &a)| f64::from(w) * a).sum();
+                let want: f64 = if packing == fast::Packing::Q8_1 {
+                    f64::from(tensmath::packed::product_reference(
+                        dtype,
+                        &bytes[r * row_bytes..(r + 1) * row_bytes],
+                        &cpu,
+                        0,
+                    ))
+                } else {
+                    wr.iter().zip(&a).map(|(&w, &a)| f64::from(w) * a).sum()
+                };
                 let exact: f64 = wr.iter().zip(&x).map(|(&w, &x)| f64::from(w) * f64::from(x)).sum();
                 worst = worst.max((f64::from(got[r]) - want).abs());
                 exact_worst = exact_worst.max((f64::from(got[r]) - exact).abs());
@@ -3239,6 +3260,8 @@ pub(crate) mod tests {
             for dtype in [
                 DTypeId::GgmlQ4_0,
                 DTypeId::GgmlQ5_0,
+                DTypeId::GgmlQ4_1,
+                DTypeId::GgmlQ5_1,
                 DTypeId::GgmlQ8_0,
                 DTypeId::GgmlQ4K,
                 DTypeId::GgmlQ5K,
@@ -3310,6 +3333,8 @@ pub(crate) mod tests {
             for (i, dtype) in [
                 DTypeId::GgmlQ4_0,
                 DTypeId::GgmlQ5_0,
+                DTypeId::GgmlQ4_1,
+                DTypeId::GgmlQ5_1,
                 DTypeId::GgmlQ8_0,
                 DTypeId::GgmlQ4K,
                 DTypeId::GgmlQ5K,
@@ -3357,7 +3382,7 @@ pub(crate) mod tests {
                 for t in 0..n {
                     let row = &x[t * cols..(t + 1) * cols];
                     let a: Vec<f64> = match packing {
-                        fast::Packing::Q8_0 => {
+                        fast::Packing::Q8_0 | fast::Packing::Q8_1 => {
                             let p = tensmath::packing::quantize_row_q8_0(row);
                             p.qs.iter().enumerate().map(|(k, &q)| f64::from(p.d[k / 32]) * f64::from(q)).collect()
                         }
@@ -3366,9 +3391,16 @@ pub(crate) mod tests {
                             p.qs.iter().enumerate().map(|(k, &q)| f64::from(p.d[k / 256]) * f64::from(q)).collect()
                         }
                     };
+                    // Q4_1 and Q5_1: the CPU's product is their definition (Q8_1's f16 block sums).
+                    let cpu = tensmath::packing::PackedRows::pack(row, 1, cols, packing);
                     for r in 0..take {
-                        let wr = reference(dtype, &bytes[(first + r) * row_bytes..(first + r + 1) * row_bytes]);
-                        let want: f64 = wr.iter().zip(&a).map(|(&w, &a)| f64::from(w) * a).sum();
+                        let wbytes = &bytes[(first + r) * row_bytes..(first + r + 1) * row_bytes];
+                        let wr = reference(dtype, wbytes);
+                        let want: f64 = if packing == fast::Packing::Q8_1 {
+                            f64::from(tensmath::packed::product_reference(dtype, wbytes, &cpu, 0))
+                        } else {
+                            wr.iter().zip(&a).map(|(&w, &a)| f64::from(w) * a).sum()
+                        };
                         worst = worst.max((f64::from(got[r * n + t]) - want).abs());
                         largest = largest.max(want.abs());
                     }
@@ -3565,6 +3597,8 @@ pub(crate) mod tests {
         for (i, dtype) in [
             DTypeId::GgmlQ4_0,
             DTypeId::GgmlQ5_0,
+            DTypeId::GgmlQ4_1,
+            DTypeId::GgmlQ5_1,
             DTypeId::GgmlQ8_0,
             DTypeId::GgmlQ4K,
             DTypeId::GgmlQ5K,
@@ -3667,6 +3701,8 @@ pub(crate) mod tests {
         for (i, dtype) in [
             DTypeId::GgmlQ4_0,
             DTypeId::GgmlQ5_0,
+            DTypeId::GgmlQ4_1,
+            DTypeId::GgmlQ5_1,
             DTypeId::GgmlQ8_0,
             DTypeId::GgmlQ4K,
             DTypeId::GgmlQ5K,
@@ -3883,6 +3919,8 @@ pub(crate) mod tests {
         for dtype in [
             DTypeId::GgmlQ4_0,
             DTypeId::GgmlQ5_0,
+            DTypeId::GgmlQ4_1,
+            DTypeId::GgmlQ5_1,
             DTypeId::GgmlQ8_0,
             DTypeId::GgmlQ4K,
             DTypeId::GgmlQ5K,

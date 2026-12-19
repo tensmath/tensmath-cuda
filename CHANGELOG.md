@@ -1,5 +1,21 @@
 # Changes
 
+## 0.3.0
+
+- Builds with tensmath 0.2.0. Q4_1 and Q5_1 in the fast mode, as tensmath 0.2.0 defines them: their activations packed as Q8_1 on the GPU
+  (`pack_q8_1`, and `swiglu_pack_q8_1` fused with the SwiGLU; each block's scale and sum in pairs after the values),
+  integer kernels for 1 to 15 tokens (`linear_fast_<format>`), and tensor-core products for more, dense and for a
+  mixture's experts (`linear_mma_<format>`, `_wide_`, `_moe_`), which give tensmath's bits. They were computed exactly,
+  their activations unpacked. gemma-4-26B-A4B, whose `ffn_down` (2,112 columns, no K format) is Q5_1 in llama-quantize's
+  files, on an RTX 5060 Ti in tensrun's fast mode: prompts 6 to 9% faster (Q4_K_M with 3 blocks' experts in CPU memory:
+  459 tokens 1,177 -> 1,261 tokens/s, 3,807 tokens 1,644 -> 1,790; an IQ4_XS mix wholly on the GPU 2,967 -> 3,182);
+  generation unchanged.
+- The packings (`Gpu::pack`, `Gpu::swiglu_packed`) and the exact products' activations laid out in lanes take their
+  memory through `Gpu::scratch`, which recovers from a full GPU (the memory held for working memory, then the pools'
+  kept buffers of other sizes). They took it from the pool directly: a request of a size the pool kept none of failed
+  on a GPU filled to the edge (gemma-4-26B's F32 routers, 3,807-token prompts on a 16 GB card).
+- Breaking, through tensmath 0.2.0: `Packing` has a third variant, `Q8_1`.
+
 ## 0.2.9
 
 - Builds with tensmath 0.1.4 (the encoders with an importance matrix, and every remaining IQ format). No change to the

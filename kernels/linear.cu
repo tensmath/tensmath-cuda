@@ -2075,6 +2075,33 @@ extern "C" __global__ void pack_q8_k(const float* x, signed char* qs, u64 d_at, 
 }
 #endif
 
+// packing::quantize_row_q8_1 ("ref"), one warp per block of 32: pack_q8_0's values and scale, and the block's sum
+// s = f16round(fl32(sum * dd)) with sum the integer sum of the 32 values and dd the scale before its rounding. The
+// scales and sums are written in pairs from byte d_at: d[2 b] the scale, d[2 b + 1] the sum, so that a product finds
+// a block's two values together whatever rows of the packing it reads.
+#ifdef TENSMATH_FORMAT_common
+extern "C" __global__ void pack_q8_1(const float* x, signed char* qs, u64 d_at, u64 blocks) {
+    grid_start();
+    float* d = (float*)((u8*)qs + d_at);
+    u32 lane = threadIdx.x % 32;
+    u64 b = (u64)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    if (b >= blocks) return;
+    float v = x[b * 32 + lane];
+    float amax = fabsf(v);
+    for (u32 o = 16; o > 0; o /= 2) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    float dd = amax / 127.0f;
+    float idv = dd != 0.0f ? 1.0f / dd : 0.0f;
+    int q = (int)roundf(v * idv);
+    qs[b * 32 + lane] = (signed char)q;
+    int sum = q;
+    for (u32 o = 16; o > 0; o /= 2) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    if (lane == 0) {
+        d[2 * b] = round_to_half(dd);
+        d[2 * b + 1] = round_to_half((float)sum * dd);
+    }
+}
+#endif
+
 // PackedRows::values: what packed activations stand for, out[i] = d[i / block] * q[i] (the dequantisation of
 // Q8_0 and Q8_K), for count values. The fast mode's input for the formats llama.cpp packs but no integer kernel
 // takes (Q2_K, Q3_K, the IQ and TQ formats): their exact product then reads these values, as on the CPU
@@ -2554,6 +2581,42 @@ FAST_ENTRIES(q8_0)
     FAST_ENTRIES(FORMAT)
 DEFINE_FAST_Q4Q5(q4_0, 18, 2, 0, 8)
 DEFINE_FAST_Q4Q5(q5_0, 22, 6, 1, 16)
+
+// Q4_1 and Q5_1 x Q8_1: a lane per block, the codes unsigned (Q5_1's fifth bits from qh, bytes 4 .. 8), and the
+// block's step fma(dw * da, I, fma(mw, sa, y)) with its minimum mw (bytes 2 .. 4) and the packed block's sum sa. Q8_1's
+// scales and sums lie in pairs (pack_q8_1): token t's are dq + 2 t (cols / 32).
+#define DEFINE_FAST_MIN(FORMAT, BYTES, CODES, FIFTH)                                                \
+    template <u32 TOK>                                                                              \
+    static __device__ __forceinline__ void fast_##FORMAT(FAST_ARGS) {                               \
+        FAST_ROW                                                                                    \
+        for (u32 blk = lane; blk < cols / 32; blk += 32) {                                          \
+            const u8* b = row + (u64)(BYTES) * blk;                                                 \
+            u32 qh = (FIFTH) ? (le16(b + 4) | (le16(b + 6) << 16)) : 0u;                            \
+            const u16* c = (const u16*)(b + (CODES));                                               \
+            int lo[4], hi[4];                                                                       \
+            _Pragma("unroll") for (u32 x = 0; x < 4; x++) {                                         \
+                u32 word = (u32)c[2 * x] | ((u32)c[2 * x + 1] << 16);                               \
+                lo[x] = (int)((word & 0x0F0F0F0Fu) | spread4((qh >> (4 * x)) & 15u));               \
+                hi[x] = (int)(((word >> 4) & 0x0F0F0F0Fu) | spread4((qh >> (16 + 4 * x)) & 15u));   \
+            }                                                                                       \
+            float dw = half_to_float(le16(b)), mw = half_to_float(le16(b + 2));                     \
+            _Pragma("unroll") for (u32 t = 0; t < TOK; t++) if (t < n) {                            \
+                const signed char* qt = qs + (u64)t * cols;                                         \
+                const float* dt = dq + (u64)t * 2 * (cols / 32);                                    \
+                const int* a = (const int*)(qt + 32ull * blk);                                      \
+                int s = 0;                                                                          \
+                _Pragma("unroll") for (u32 x = 0; x < 4; x++) {                                     \
+                    s = dp4a(lo[x], a[x], s);                                                       \
+                    s = dp4a(hi[x], a[4 + x], s);                                                   \
+                }                                                                                   \
+                acc[t] = fmaf(dw * dt[2 * blk], (float)s, fmaf(mw, dt[2 * blk + 1], acc[t]));       \
+            }                                                                                       \
+        }                                                                                           \
+        FAST_END                                                                                    \
+    }                                                                                               \
+    FAST_ENTRIES(FORMAT)
+DEFINE_FAST_MIN(q4_1, 20, 4, 0)
+DEFINE_FAST_MIN(q5_1, 24, 8, 1)
 
 // Four MXFP4 codes (one in each byte, 0..15) as their four KVALUES_FP4 values, signed bytes: the magnitudes
 // 0, 1, 2, 3 | 4, 6, 8, 12 and their negations picked by byte permutes, the code's bit 3 choosing the sign.

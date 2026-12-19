@@ -30,9 +30,9 @@
 //!
 //! - F32 and F16 weights: llama.cpp packs nothing for them, so both modes
 //!   compute them exactly, as the fast mode should.
-//! - Q4_1 and Q5_1 (Q8_1 packing): exact. Every other format llama.cpp packs has integer kernels; a format
-//!   added to a packing without them would take [`Rewrite::Dequantised`]: its activations packed and dequantised,
-//!   then the exact kernels.
+//! - Every format llama.cpp packs has integer kernels here, Q4_1 and Q5_1 (Q8_1 packing) among them; a format added
+//!   to a packing without them would take [`Rewrite::Dequantised`]: its activations packed and dequantised, then the
+//!   exact kernels.
 //! - Products of 16 tokens or more on a GPU without the tensor-core module (older than the RTX 30 series): exact.
 
 /// From this many tokens the tensor-core products take `linear_mma_wide_<format>`: blocks of 64 rows by 128
@@ -128,6 +128,7 @@ pub(super) fn packing_for(dtype: DTypeId) -> Option<Packing> {
         | DTypeId::GgmlIq1M
         | DTypeId::GgmlTq1_0
         | DTypeId::GgmlTq2_0 => Some(Packing::Q8K),
+        DTypeId::GgmlQ4_1 | DTypeId::GgmlQ5_1 => Some(Packing::Q8_1),
         _ => None,
     }
 }
@@ -137,6 +138,7 @@ pub(super) fn packing_for(dtype: DTypeId) -> Option<Packing> {
 pub(super) struct Packers {
     q8_0: Function,
     q8_k: Function,
+    q8_1: Function,
     /// `packed_values`: what packed rows stand for, in f32.
     values: Function,
 }
@@ -145,6 +147,7 @@ impl Packers {
     pub(super) fn load(module: &Module) -> Result<Self> {
         Ok(Packers {
             q8_0: module.function("pack_q8_0")?,
+            q8_1: module.function("pack_q8_1")?,
             q8_k: module.function("pack_q8_k")?,
             values: module.function("packed_values")?,
         })
@@ -162,7 +165,13 @@ pub enum Rewrite {
     Dequantised(Packing),
 }
 
-/// `n` rows of `cols` activations packed on the GPU: `n * cols` int8 values, then one f32 scale per block.
+/// The floats a packed block's scales take ([`Packed`]): Q8_1's scale and sum (in pairs), or the others' scale.
+pub(crate) fn scale_floats(packing: Packing) -> usize {
+    if packing == Packing::Q8_1 { 2 } else { 1 }
+}
+
+/// `n` rows of `cols` activations packed on the GPU: `n * cols` int8 values, then one f32 scale per block (Q8_1: the
+/// scale and the block's sum, in pairs).
 #[derive(Debug)]
 pub struct Packed {
     buffer: PooledBuffer,
@@ -186,7 +195,7 @@ impl Packed {
         let blocks = values / self.packing.block();
         let mut qs = vec![0u8; values];
         gpu.device.download(self.buffer.buffer(), 0, &mut qs)?;
-        let mut d = vec![0u8; 4 * blocks];
+        let mut d = vec![0u8; 4 * blocks * scale_floats(self.packing)];
         gpu.device.download(self.buffer.buffer(), self.d_at, &mut d)?;
         Ok((
             qs.into_iter().map(|b| b as i8).collect(),
@@ -207,8 +216,8 @@ impl GpuWeights {
     }
 
     /// What the fast mode's exact products with these weights read in place of the activations ([`Rewrite`]):
-    /// None where they read them as they are (F32 and F16 weights; Q4_1 and Q5_1, whose packing, Q8_1, is not
-    /// implemented; and formats with integer products, which do not take the exact way in the fast mode).
+    /// None where they read them as they are (F32 and F16 weights, and formats with integer products, which do not
+    /// take the exact way in the fast mode).
     pub fn fast_rewrite(&self) -> Option<Rewrite> {
         if self.dtype == DTypeId::Bfloat16 {
             return Some(Rewrite::Bf16);
@@ -273,9 +282,9 @@ pub fn launch_products_fast(
             _ => Way::Exact,
         },
     };
-    let (mut q8_0, mut q8k, mut bf16, mut halves) = (None, None, None, None);
+    let (mut q8_0, mut q8k, mut q8_1, mut bf16, mut halves) = (None, None, None, None, None);
     // The dequantised inputs, one per packing, made when a run first needs one.
-    let (mut values_q8_0, mut values_q8k) = (None, None);
+    let (mut values_q8_0, mut values_q8k, mut values_q8_1) = (None, None, None);
     let mut at = 0;
     for run in parts.chunk_by(|a, b| way(a.0) == way(b.0)) {
         match way(run[0].0) {
@@ -283,6 +292,7 @@ pub fn launch_products_fast(
                 let slot = match packing {
                     Packing::Q8_0 => &mut q8_0,
                     Packing::Q8K => &mut q8k,
+                    Packing::Q8_1 => &mut q8_1,
                 };
                 if slot.is_none() {
                     *slot = Some(gpu.pack(x, x_at, n, cols, packing)?);
@@ -311,6 +321,7 @@ pub fn launch_products_fast(
                 let slot = match packing {
                     Packing::Q8_0 => &mut values_q8_0,
                     Packing::Q8K => &mut values_q8k,
+                    Packing::Q8_1 => &mut values_q8_1,
                 };
                 if slot.is_none() {
                     *slot = Some(gpu.rewrite(x, x_at, n, cols, Rewrite::Dequantised(packing))?);
@@ -774,26 +785,30 @@ impl Gpu {
         x.check_range(4 * x_at, 4 * n * cols)?;
         let blocks = n * cols / block;
         let d_at = (n * cols).div_ceil(16) * 16;
-        let mut buffer = self.scratch.take(d_at + 4 * blocks.max(1))?;
+        let scales = 4 * blocks * scale_floats(packing);
+        // Through `Gpu::scratch`, which recovers from a full GPU (the held working memory, then the pools' kept
+        // buffers of other sizes): a packing's size is often one the pools keep none of.
+        let mut buffer = self.scratch((d_at + scales.max(4)).div_ceil(4))?;
         if blocks > 0 {
             let kernel = match packing {
                 Packing::Q8_0 => &self.packers.q8_0,
                 Packing::Q8K => &self.packers.q8_k,
+                Packing::Q8_1 => &self.packers.q8_1,
             };
             let grid = u32::try_from(blocks.div_ceil(FAST_WARPS))
                 .map_err(|_| Error::Unsupported { detail: "too many blocks to pack".into() })?;
             let out = buffer.buffer_mut();
-            out.check_range(d_at, 4 * blocks)?;
+            out.check_range(d_at, scales)?;
             let mut arguments = [
                 KernelArg::InAt(x, 4 * x_at),
                 KernelArg::OutAt(out, 0),
                 KernelArg::U64(d_at as u64),
                 KernelArg::U64(blocks as u64),
             ];
-            // SAFETY: pack_q8_0 / pack_q8_k(const float* x, signed char* qs, u64 d_at, u64 blocks), a warp
+            // SAFETY: pack_q8_0 / pack_q8_k / pack_q8_1(const float* x, signed char* qs, u64 d_at, u64 blocks), a warp
             // per block: it reads blocks * block floats of x from x_at (inside, checked above), writes as many
-            // bytes of `out` from 0 and `blocks` floats from byte d_at (inside, checked above; d_at is past
-            // the values and 16-byte aligned).
+            // bytes of `out` from 0 and `blocks` floats (pack_q8_1: twice as many) from byte d_at (inside, checked
+            // above; d_at is past the values and 16-byte aligned).
             unsafe { kernel.launch([grid, 1, 1], [32 * FAST_WARPS as u32, 1, 1], &mut arguments) }?;
         }
         Ok(Packed { buffer, packing, n, cols, d_at })
@@ -827,16 +842,20 @@ impl Gpu {
         u.check_range(4 * u_at, 4 * n * cols)?;
         let blocks = n * cols / block;
         let d_at = (n * cols).div_ceil(16) * 16;
-        let mut buffer = self.scratch.take(d_at + 4 * blocks.max(1))?;
+        let scales = 4 * blocks * scale_floats(packing);
+        // Through `Gpu::scratch`, which recovers from a full GPU (the held working memory, then the pools' kept
+        // buffers of other sizes): a packing's size is often one the pools keep none of.
+        let mut buffer = self.scratch((d_at + scales.max(4)).div_ceil(4))?;
         if blocks > 0 {
             let kernel = match packing {
                 Packing::Q8_0 => &self.ops.swiglu_pack_q8_0,
                 Packing::Q8K => &self.ops.swiglu_pack_q8_k,
+                Packing::Q8_1 => &self.ops.swiglu_pack_q8_1,
             };
             let grid = u32::try_from(blocks.div_ceil(FAST_WARPS))
                 .map_err(|_| Error::Unsupported { detail: "too many blocks to pack".into() })?;
             let out = buffer.buffer_mut();
-            out.check_range(d_at, 4 * blocks)?;
+            out.check_range(d_at, scales)?;
             let mut arguments = [
                 KernelArg::InAt(g, 4 * g_at),
                 KernelArg::InAt(u, 4 * u_at),
@@ -844,7 +863,7 @@ impl Gpu {
                 KernelArg::U64(d_at as u64),
                 KernelArg::U64(blocks as u64),
             ];
-            // SAFETY: swiglu_pack_q8_0 / swiglu_pack_q8_k(const float* g, const float* u, signed char* qs, u64 d_at,
+            // SAFETY: swiglu_pack_q8_0 / _q8_k / _q8_1 (scales and sums in pairs)(const float* g, const float* u, signed char* qs, u64 d_at,
             // u64 blocks), a warp per block: it reads blocks * block floats of g and u from their starts (inside,
             // checked above), writes as many bytes of `out` from 0 and `blocks` floats from byte d_at (inside,
             // checked above; d_at is past the values and 16-byte aligned).
@@ -861,6 +880,11 @@ impl Gpu {
     /// [`Error::Driver`] if the driver fails.
     pub fn packed_values(&self, packed: &Packed) -> Result<PooledBuffer> {
         let count = packed.n * packed.cols;
+        if packed.packing == Packing::Q8_1 {
+            return Err(Error::Unsupported {
+                detail: "Q8_1's values are Q8_0's: pack as Q8_0 for them (`Gpu::rewrite`)".into(),
+            });
+        }
         let mut out = self.scratch(count)?;
         if count > 0 {
             let source = packed.buffer.buffer();
@@ -891,6 +915,8 @@ impl Gpu {
     pub fn rewrite(&self, x: &GpuBuffer, x_at: usize, n: usize, cols: usize, rewrite: Rewrite) -> Result<PooledBuffer> {
         match rewrite {
             Rewrite::Bf16 => self.round_bf16(x, x_at, n * cols),
+            // Q8_1's values and scales are Q8_0's (its sums are not values), so its dequantised form is Q8_0's.
+            Rewrite::Dequantised(Packing::Q8_1) => self.packed_values(&self.pack(x, x_at, n, cols, Packing::Q8_0)?),
             Rewrite::Dequantised(packing) => self.packed_values(&self.pack(x, x_at, n, cols, packing)?),
         }
     }
@@ -946,7 +972,8 @@ impl Gpu {
             assert!(s.len() >= n_expert, "a scale per expert");
         }
         let block = packed.packing.block();
-        let (q_step, d_step) = if per_slot { (packed.cols, packed.cols / block) } else { (0, 0) };
+        let per_row = packed.cols / block * scale_floats(packed.packing);
+        let (q_step, d_step) = if per_slot { (packed.cols, per_row) } else { (0, 0) };
         let scales_buffer = scales.map_or(packed.buffer.buffer(), |s| s.buffer());
         let mut arguments = [
             KernelArg::InAt(weights.memory(), row_offset * weights.row_bytes),

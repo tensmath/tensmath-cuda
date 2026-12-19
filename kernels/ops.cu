@@ -321,7 +321,7 @@ extern "C" __global__ void swiglu(float* g, const float* u, u64 count) {
 }
 
 // The swiglu above and the fast mode's packing of its result in one pass, for the down projection's input: g is
-// not written, and the packed bytes and scales are those `swiglu` then `pack_q8_k` / `pack_q8_0` (linear.cu,
+// not written, and the packed bytes and scales are those `swiglu` then `pack_q8_k` / `pack_q8_0` / `pack_q8_1` (linear.cu,
 // packing.rs) give, one warp per block of 256 or 32 values. It saves writing the gated values and reading them back.
 static __device__ __forceinline__ float swiglu_value(float x, float u) { return x / (1.0f + def_exp(-x)) * u; }
 
@@ -378,6 +378,28 @@ extern "C" __global__ void swiglu_pack_q8_0(const float* g, const float* u, sign
     float idv = dd != 0.0f ? 1.0f / dd : 0.0f;
     qs[i] = (signed char)roundf(v * idv);
     if (lane == 0) d[b] = from_half(to_half(dd));
+}
+
+// The same for Q8_1 (Q4_1 and Q5_1 down projections): pack_q8_1's values, and its scales and sums in pairs.
+extern "C" __global__ void swiglu_pack_q8_1(const float* g, const float* u, signed char* qs, u64 d_at, u64 blocks) {
+    float* d = (float*)((unsigned char*)qs + d_at);
+    u32 lane = threadIdx.x % 32;
+    u64 b = (u64)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    if (b >= blocks) return;
+    u64 i = b * 32 + lane;
+    float v = swiglu_value(g[i], u[i]);
+    float amax = fabsf(v);
+    for (u32 o = 16; o > 0; o /= 2) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    float dd = amax / 127.0f;
+    float idv = dd != 0.0f ? 1.0f / dd : 0.0f;
+    int q = (int)roundf(v * idv);
+    qs[i] = (signed char)q;
+    int sum = q;
+    for (u32 o = 16; o > 0; o /= 2) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    if (lane == 0) {
+        d[2 * b] = from_half(to_half(dd));
+        d[2 * b + 1] = from_half(to_half((float)sum * dd));
+    }
 }
 
 // tensmath::ops::swiglu_oai (gpt-oss): x = min(g, 7), y = clamp(u, -7, 7), g = x / (1 + exp(-1.702 x)) * (y + 1),

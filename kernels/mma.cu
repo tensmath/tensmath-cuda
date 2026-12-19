@@ -11,7 +11,9 @@
 // step one fused multiply-add:
 //
 //   Q4_0, Q5_0, Q8_0, each block of 32:   I = sum w*a  (w = q - 8, q - 16, q)      y = fma(dw * da, I, y)
-//   MXFP4, IQ4_NL, each block of 32:      the same with w a table value
+//   Q4_1, Q5_1, each block of 32:         I = sum q*a  (q the code)                y = fma(dw * da, I, fma(mw, sa, y))
+//                                         (Q8_1 packing: sa the packed block's sum)
+//   MXFP4, IQ4_NL, each block of 32:      the same as Q4_0 with w a table value
 //   NVFP4, each sub-block of 16:          the same per 16 values with w a table value, dw ue4m3_half(d[s]), and
 //                                         da the scale of the packed block of 32 that holds the sub-block
 //   Q4_K, Q5_K, each block of 256:        I = sum over sub-blocks of 32: sc * sum q*a
@@ -89,6 +91,8 @@ typedef unsigned long long u64;
 #define WIDE_ROWS_q5_k 128
 #define WIDE_ROWS_q4_0 64
 #define WIDE_ROWS_q5_0 64
+#define WIDE_ROWS_q4_1 64
+#define WIDE_ROWS_q5_1 64
 #define WIDE_ROWS_q8_0 64
 #define WIDE_ROWS_q6_k 64
 #define WIDE_ROWS_q3_k 64
@@ -118,6 +122,8 @@ typedef unsigned long long u64;
 #define NARROW_BLOCKS_q4_0 4
 #define NARROW_BLOCKS_q5_0 4
 #define NARROW_BLOCKS_q8_0 3
+#define NARROW_BLOCKS_q4_1 4
+#define NARROW_BLOCKS_q5_1 4
 #define NARROW_BLOCKS_q4_k 4
 #define NARROW_BLOCKS_q5_k 4
 #define NARROW_BLOCKS_q6_k 3
@@ -331,7 +337,8 @@ struct TilesM {
     // sub-block scales (int8).
     u8 sc[M][8];
     // Q4_K, Q5_K: the block's 8 minimums. Q2_K: the block's 16 minimums, each half writing its 8 (the product with the
-    // activations' sums is taken once a block, at its end).
+    // activations' sums is taken once a block, at its end). Q4_1, Q5_1: the minimums of the chunk's 4 blocks, as
+    // floats.
     u8 mw[M][16];
 };
 using Tiles = TilesM<TILE_M>;
@@ -344,7 +351,8 @@ struct XTiles {
     // Per token: Q8_0 packing the scales of the chunk's 4 blocks; Q8_K the block's scale in xd[0].
     float xd[4][TN];
     // Q4_K, Q5_K: the sums of the block's 8 sub-blocks of packed activations, low byte (0..255) and high
-    // byte (signed), for the minimums' product on the tensor cores.
+    // byte (signed), for the minimums' product on the tensor cores. Q8_1 (Q4_1, Q5_1): the chunk's 4 block sums
+    // `s`, as floats, in xlo.
     u8 xlo[TN][16];
     signed char xhi[TN][16];
 };
@@ -534,6 +542,54 @@ template <u32 M> static __device__ __forceinline__ void store_q5_0(TilesM<M>& t,
     store_q5_0_block(t, r, 64 * p + 32, v[6], q1);
     t.wd[r][2 * p] = half_to_float(v[0] & 0xFFFFu);
     t.wd[r][2 * p + 1] = half_to_float(v[5] >> 16);
+}
+
+// Q4_1: blocks of 20 bytes (an f16 scale, an f16 minimum, 16 code bytes); part p takes bytes 40 p .. 40 p + 40 of the
+// chunk's 80. Value i < 16 is the low nibble of code byte i, value 16 + i the high nibble: the codes as they are
+// (below 16, so the signed bytes the tensor cores read hold them), the minimum kept apart (`TilesM::mw`, as floats).
+static __device__ __forceinline__ void fetch_q4_1(const u8* row, u32 c, u32 p, u32 nb, u32* v) {
+    const u8* b = row + 80ull * c + 40 * p;
+    FETCH_LEGACY(40, 20)
+}
+template <u32 M> static __device__ __forceinline__ void store_q4_1(TilesM<M>& t, u32 r, u32 c, u32 p, const u32* v) {
+    // Block 2 p: scale and minimum in word 0, codes in words 1..5; block 2 p + 1: word 5, codes in words 6..10.
+#pragma unroll
+    for (u32 h = 0; h < 2; h++) {
+        const u32* q = v + 5 * h + 1;
+        u32 at = 64 * p + 32 * h;
+        *(uint4*)&t.wt[r][at] =
+            make_uint4(q[0] & 0x0F0F0F0Fu, q[1] & 0x0F0F0F0Fu, q[2] & 0x0F0F0F0Fu, q[3] & 0x0F0F0F0Fu);
+        *(uint4*)&t.wt[r][at + 16] = make_uint4((q[0] >> 4) & 0x0F0F0F0Fu, (q[1] >> 4) & 0x0F0F0F0Fu,
+                                                (q[2] >> 4) & 0x0F0F0F0Fu, (q[3] >> 4) & 0x0F0F0F0Fu);
+        t.wd[r][2 * p + h] = half_to_float(v[5 * h] & 0xFFFFu);
+        *(float*)&t.mw[r][4 * (2 * p + h)] = half_to_float(v[5 * h] >> 16);
+    }
+}
+
+// Q5_1: blocks of 24 bytes (an f16 scale, an f16 minimum, the 32 fifth bits, 16 code bytes); part p takes bytes 48 p
+// .. 48 p + 48 of the chunk's 96. Value i < 16 is the low nibble of code byte i with bit i, value 16 + i the high
+// nibble with bit 16 + i: the codes as they are (below 32), the minimum kept apart as for Q4_1.
+static __device__ __forceinline__ void fetch_q5_1(const u8* row, u32 c, u32 p, u32 nb, u32* v) {
+    const u8* b = row + 96ull * c + 48 * p;
+    FETCH_LEGACY(48, 24)
+}
+template <u32 M> static __device__ __forceinline__ void store_q5_1(TilesM<M>& t, u32 r, u32 c, u32 p, const u32* v) {
+    // Block 2 p: scale and minimum in word 0, fifth bits in word 1, codes in words 2..6; block 2 p + 1: words 6..12.
+#pragma unroll
+    for (u32 h = 0; h < 2; h++) {
+        const u32* q = v + 6 * h + 2;
+        u32 qh = v[6 * h + 1], at = 64 * p + 32 * h;
+        u32 lo[4], hi[4];
+#pragma unroll
+        for (u32 k = 0; k < 4; k++) {
+            lo[k] = (q[k] & 0x0F0F0F0Fu) | spread4((qh >> (4 * k)) & 15u);
+            hi[k] = ((q[k] >> 4) & 0x0F0F0F0Fu) | spread4((qh >> (16 + 4 * k)) & 15u);
+        }
+        *(uint4*)&t.wt[r][at] = make_uint4(lo[0], lo[1], lo[2], lo[3]);
+        *(uint4*)&t.wt[r][at + 16] = make_uint4(hi[0], hi[1], hi[2], hi[3]);
+        t.wd[r][2 * p + h] = half_to_float(v[6 * h] & 0xFFFFu);
+        *(float*)&t.mw[r][4 * (2 * p + h)] = half_to_float(v[6 * h] >> 16);
+    }
 }
 
 // Q4_K: chunk c is half h = c % 2 of block c / 2 (144 bytes, 16-byte aligned): d, dmin, 12 bytes of scales
@@ -941,11 +997,15 @@ template <u32 M> static __device__ __forceinline__ void store_zero_row(TilesM<M>
 struct Xs {
     uint4 v[4];
     float4 d;
+    // Q8_1: the chunk's 4 block sums.
+    float4 s;
 };
 
 template <u32 TN>
+// `layout`: 0 Q8_0 (a scale per block of 32), 1 Q8_K (one per block of 256), 2 Q8_1 (a scale and a sum per block of 32,
+// in pairs: pack_q8_1).
 static __device__ __forceinline__ void fetch_x(Xs& x, const signed char* qs, const float* dq, u32 cols, u32 n,
-                                               u32 token0, u32 c, u32 nb, bool k_packing) {
+                                               u32 token0, u32 c, u32 nb, u32 layout) {
 #pragma unroll
     for (u32 i = 0; i < 2; i++) {
         u32 piece = threadIdx.x + 2 * TN * i, tok = piece / 4, quarter = piece % 4;
@@ -959,9 +1019,16 @@ static __device__ __forceinline__ void fetch_x(Xs& x, const signed char* qs, con
         }
     }
     x.d = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    x.s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     u32 tok = threadIdx.x;
     if (tok < TN && token0 + tok < n) {
-        if (k_packing) {
+        if (layout == 2) {
+            const float* d = dq + 2 * ((u64)(token0 + tok) * (cols / 32) + 4 * c);
+            x.d.x = d[0], x.s.x = d[1];
+            if (nb > 1) x.d.y = d[2], x.s.y = d[3];
+            if (nb > 2) x.d.z = d[4], x.s.z = d[5];
+            if (nb > 3) x.d.w = d[6], x.s.w = d[7];
+        } else if (layout == 1) {
             x.d.x = dq[(u64)(token0 + tok) * (cols / 256) + c / 2];
         } else {
             // The chunk's scales; one by one where the token's run of them is not 16-byte aligned (rows
@@ -981,7 +1048,8 @@ static __device__ __forceinline__ void fetch_x(Xs& x, const signed char* qs, con
 
 template <u32 TN>
 // `sums`: 0 none; 1 each piece's sum of 32, at 4 (c % 2) + quarter of its block's 8 (Q4_K, Q5_K); 2 its two sums
-// of 16, at 8 (c % 2) + 2 quarter and + 1 of its block's 16 (Q2_K).
+// of 16, at 8 (c % 2) + 2 quarter and + 1 of its block's 16 (Q2_K); 3 the chunk's Q8_1 block sums, as floats (Q4_1,
+// Q5_1).
 static __device__ __forceinline__ void store_x(XTiles<TN>& t, const Xs& x, u32 c, u32 sums) {
 #pragma unroll
     for (u32 i = 0; i < 2; i++) {
@@ -1020,6 +1088,7 @@ static __device__ __forceinline__ void store_x(XTiles<TN>& t, const Xs& x, u32 c
         t.xd[1][tok] = x.d.y;
         t.xd[2][tok] = x.d.z;
         t.xd[3][tok] = x.d.w;
+        if (sums == 3) *(float4*)&t.xlo[tok][0] = x.s;
     }
 }
 
@@ -1079,12 +1148,15 @@ static __device__ __forceinline__ void mma_k16_u8s8(int* d, u32 a0, u32 a1, u32 
 // KIND 0: Q4_0, Q5_0, Q8_0, MXFP4, IQ4_NL (a float step per 32 columns); 1: Q4_K, Q5_K (codes unsigned, minimums);
 // 2: Q6_K, Q3_K, IQ2_XS, IQ2_S, IQ1_M, TQ (signed values, integer scales per 16); 3: Q2_K (codes, scales and
 // minimums per 16); 4: IQ4_XS, IQ2_XXS, IQ3_XXS, IQ3_S, IQ1_S (signed values, scales per 32: half the tensor-core
-// instructions of 2, the same integers); 5: NVFP4 (signed values, a float step per 16 columns, Q8_0 packing).
+// instructions of 2, the same integers); 5: NVFP4 (signed values, a float step per 16 columns, Q8_0 packing); 6: Q4_1,
+// Q5_1 (codes, a float step with the minimum per 32 columns, Q8_1 packing).
 // BIASED (KIND 0 only): the tensor cores start each block's sum from FLOAT_BIAS, so that it comes out as the bits of
 // a float (a block's sum is below 32 * 128 * 128 = 2^19 in magnitude) and the integer addition of small_int_to_float
 // is saved; the same values. DECISION: Q4_0 and MXFP4 (2026-12-07, prompts A/B on the RTX 5060 Ti: gemma-4-26b's Q4_0
 // matrices 9% faster and its prompt 3%, gpt-oss's prompt 2%); not Q8_0 (Spark-X2.5's prompt 2% slower); Q5_0 and
 // IQ4_NL not measured, so left as they were.
+// The packed activations' layout a KIND reads (`fetch_x`).
+#define X_LAYOUT(KIND) ((KIND) == 6 ? 2u : ((KIND) != 0 && (KIND) != 5 ? 1u : 0u))
 #define DEFINE_MMA(FORMAT, KIND) DEFINE_MMA_BIASED(FORMAT, KIND, 0)
 #define DEFINE_MMA_BIASED(FORMAT, KIND, BIASED)                                                               \
     /* The product of rows first_row + row0 .. of the weights with packed tokens token0 .., the block's tile */ \
@@ -1110,7 +1182,7 @@ static __device__ __forceinline__ void mma_k16_u8s8(int* d, u32 a0, u32 a1, u32 
         u32 chunks = (cols + CHUNK - 1) / CHUNK;                                                              \
         auto nb_of = [&](u32 c) { return min(4u, (cols - CHUNK * c) / 32); };                                 \
         if (row_in) fetch_##FORMAT(wrow, 0, fp, nb_of(0), v);                                                 \
-        fetch_x<TN>(x, qs, dq, cols, n, token0, 0, nb_of(0), (KIND) != 0 && (KIND) != 5);                         \
+        fetch_x<TN>(x, qs, dq, cols, n, token0, 0, nb_of(0), X_LAYOUT(KIND));                                \
         /* The warp's 16 MI rows rb .. and 32 tokens tb ..; its accumulators per (row tile, token tile).      \
            TN / 32 warps across the tokens, the rest down the rows: MI 2 for TM 64, 4 for TM 128. */          \
         constexpr u32 WARPS = TN == 64 ? 4 : 8, MI = TM / (WARPS / (TN / 32)) / 16;                         \
@@ -1133,11 +1205,11 @@ static __device__ __forceinline__ void mma_k16_u8s8(int* d, u32 a0, u32 a1, u32 
             } else if (fetcher) {                                                                             \
                 store_zero_row(t, fr, fp);                                                                    \
             }                                                                                                 \
-            store_x<TN>(tx, x, c, (KIND) == 1 ? 1u : (KIND) == 3 ? 2u : 0u);                                     \
+            store_x<TN>(tx, x, c, (KIND) == 1 ? 1u : (KIND) == 3 ? 2u : (KIND) == 6 ? 3u : 0u);                  \
             __syncthreads();                                                                                  \
             if (c + 1 < chunks) {                                                                             \
                 if (row_in) fetch_##FORMAT(wrow, c + 1, fp, nb_of(c + 1), v);                                 \
-                fetch_x<TN>(x, qs, dq, cols, n, token0, c + 1, nb_of(c + 1), (KIND) != 0 && (KIND) != 5);         \
+                fetch_x<TN>(x, qs, dq, cols, n, token0, c + 1, nb_of(c + 1), X_LAYOUT(KIND));                 \
             }                                                                                                 \
             _Pragma("unroll") for (u32 kk = 0; kk < 4; kk++) {                                                \
                 /* A block past the row's end adds nothing, not even a zero (which would turn a -0 into +0). */ \
@@ -1165,6 +1237,22 @@ static __device__ __forceinline__ void mma_k16_u8s8(int* d, u32 a0, u32 a1, u32 
                             acc[i][j][1] = fmaf(w0 * xd.y, f[1], acc[i][j][1]);                               \
                             acc[i][j][2] = fmaf(w1 * xd.x, f[2], acc[i][j][2]);                               \
                             acc[i][j][3] = fmaf(w1 * xd.y, f[3], acc[i][j][3]);                               \
+                        }                                                                                     \
+                    } else if ((KIND) == 6) {                                                                 \
+                        /* The minimum's term first, then the integer sum's: fma(dw * da, I, fma(mw, sa, y)). */ \
+                        float w0 = t.wd[r0][kk], w1 = t.wd[r1][kk];                                           \
+                        float m0 = *(const float*)&t.mw[r0][4 * kk], m1 = *(const float*)&t.mw[r1][4 * kk];   \
+                        _Pragma("unroll") for (u32 j = 0; j < 4; j++) {                                       \
+                            int d[4];                                                                         \
+                            mma_k32_s8(d, a[i], b[j]);                                                        \
+                            u32 tok = tb + 8 * j + 2 * tig;                                                   \
+                            float2 xd = *(const float2*)&tx.xd[kk][tok];                                      \
+                            float sa0 = *(const float*)&tx.xlo[tok][4 * kk];                                  \
+                            float sa1 = *(const float*)&tx.xlo[tok + 1][4 * kk];                              \
+                            acc[i][j][0] = fmaf(w0 * xd.x, small_int_to_float(d[0]), fmaf(m0, sa0, acc[i][j][0])); \
+                            acc[i][j][1] = fmaf(w0 * xd.y, small_int_to_float(d[1]), fmaf(m0, sa1, acc[i][j][1])); \
+                            acc[i][j][2] = fmaf(w1 * xd.x, small_int_to_float(d[2]), fmaf(m1, sa0, acc[i][j][2])); \
+                            acc[i][j][3] = fmaf(w1 * xd.y, small_int_to_float(d[3]), fmaf(m1, sa1, acc[i][j][3])); \
                         }                                                                                     \
                     } else if ((KIND) == 1) {                                                                 \
                         u32 s = 4 * (c % 2) + kk;                                                             \
@@ -1217,7 +1305,7 @@ static __device__ __forceinline__ void mma_k16_u8s8(int* d, u32 a0, u32 a1, u32 
                     }                                                                                         \
                 }                                                                                             \
             }                                                                                                 \
-            if ((KIND) != 0 && (KIND) != 5 && c % 2 == 1) {                                                   \
+            if ((KIND) != 0 && (KIND) != 5 && (KIND) != 6 && c % 2 == 1) {                                   \
                 /* The end of a block of 256: its float step, in block order. */                              \
                 _Pragma("unroll") for (u32 i = 0; i < MI; i++) {                                              \
                     u32 r0 = rb + 16 * i + gid, r1 = r0 + 8;                                                  \
@@ -1314,15 +1402,19 @@ static __device__ __forceinline__ void mma_k16_u8s8(int* d, u32 a0, u32 a1, u32 
         u32 e = runs[3 * blockIdx.z], first = runs[3 * blockIdx.z + 1], m = runs[3 * blockIdx.z + 2];         \
         if (blockIdx.x * 64 >= m) return;                                                                     \
         float s = has_scales ? scales[e] : 1.0f;                                                              \
-        u32 blocks = cols / ((KIND) == 0 || (KIND) == 5 ? 32 : 256);                                          \
+        u32 blocks = cols / ((KIND) == 0 || (KIND) == 5 || (KIND) == 6 ? 32 : 256);                            \
+        /* Q8_1's scales and sums lie in pairs: two floats a block. */                                         \
+        u64 per_block = (KIND) == 6 ? 2 : 1;                                                                  \
         mma_##FORMAT<64, 64>(w, (u64)e * expert_rows + row_offset, row_bytes, qs + (u64)first * cols,         \
-                         dq + (u64)first * blocks, cols, m, rows, [&](u32 r, u32 tok, float v) {               \
+                         dq + (u64)first * blocks * per_block, cols, m, rows, [&](u32 r, u32 tok, float v) {   \
                              y[(u64)(first + tok) * ld + r] = affine ? v * s + 0.0f : v;                       \
                          });                                                                                  \
     }
 
 DEFINE_MMA_BIASED(q4_0, 0, 1)
 DEFINE_MMA(q5_0, 0)
+DEFINE_MMA(q4_1, 6)
+DEFINE_MMA(q5_1, 6)
 DEFINE_MMA(q8_0, 0)
 DEFINE_MMA(q4_k, 1)
 DEFINE_MMA(q5_k, 1)
