@@ -1,5 +1,10 @@
 # Changes
 
+## 0.2.9
+
+- Builds with tensmath 0.1.4 (the encoders with an importance matrix, and every remaining IQ format). No change to the
+  kernels or the API.
+
 ## 0.2.8
 
 - `compiling()`: whether the driver is compiling kernel code now, and the time spent compiling so far in the
