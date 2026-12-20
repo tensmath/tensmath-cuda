@@ -1232,6 +1232,83 @@ impl GpuWeights {
         }))
     }
 
+    /// Resident weights of `rows` rows of `cols` values of `dtype` whose contents are not yet set: memory a caller
+    /// fills a run of rows at a time ([`GpuWeights::fill_rows`], [`GpuWeights::fill_rows_async`]) and may fill again,
+    /// for a store of a mixture's experts chosen as a reply goes (a slot an expert). Within the budget for weights,
+    /// as [`GpuWeights::upload`]'s. A kernel may read rows before they are filled: what it computes from them is
+    /// undefined values, never an error.
+    ///
+    /// Returns `None` where `upload` would: the format has no kernel here, its rows are not whole blocks, or the
+    /// budget has no room.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Driver`] if the driver fails otherwise.
+    pub fn reserve(gpu: &Arc<Gpu>, dtype: DTypeId, row_bytes: usize, cols: usize, rows: usize) -> Result<Option<Self>> {
+        let Some(kernels) = gpu.kernels.get(dtype)? else { return Ok(None) };
+        if row_bytes == 0 || rows == 0 || tensmath::quant::value_count(dtype, row_bytes) != Some(cols) {
+            return Ok(None);
+        }
+        let len = rows * row_bytes;
+        let Ok(reservation) = gpu.budget().try_reserve(gpu.lasting_bytes(len + WEIGHTS_SPARE)) else {
+            return Ok(None);
+        };
+        let buffer = match gpu.lasting(len + WEIGHTS_SPARE) {
+            Ok(buffer) => buffer,
+            Err(Error::OutOfMemory { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        Ok(Some(GpuWeights {
+            gpu: Arc::clone(gpu),
+            buffer: WeightsMemory::Resident(buffer),
+            len,
+            kernels,
+            dtype,
+            row_bytes,
+            cols,
+            _reservation: Some(reservation),
+        }))
+    }
+
+    /// Where `bytes` (whole rows) go when they become rows `first_row ..` of these resident weights.
+    fn rows_range(&mut self, first_row: usize, bytes: &[u8]) -> Result<(&mut GpuBuffer, usize)> {
+        let at = first_row * self.row_bytes;
+        let fits = bytes.len().is_multiple_of(self.row_bytes) && at + bytes.len() <= self.len;
+        match &mut self.buffer {
+            WeightsMemory::Resident(buffer) if fits => Ok((buffer, at)),
+            _ => Err(Error::OutOfBounds { offset: at, len: bytes.len(), size: self.len }),
+        }
+    }
+
+    /// Copies `bytes` (whole rows) over rows `first_row ..` of resident weights; done when this returns.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfBounds`] if the rows are not whole or not inside the weights, or the weights are a staged copy;
+    /// [`Error::Driver`] if the driver fails.
+    pub fn fill_rows(&mut self, first_row: usize, bytes: &[u8]) -> Result<()> {
+        let device = self.gpu.device.clone();
+        let (buffer, at) = self.rows_range(first_row, bytes)?;
+        device.upload(bytes, buffer, at)
+    }
+
+    /// [`GpuWeights::fill_rows`] with the copy queued on `stream`: a kernel that reads the rows must wait for an
+    /// event recorded on `stream` after this call.
+    ///
+    /// # Errors
+    ///
+    /// As for `fill_rows`.
+    ///
+    /// # Safety
+    ///
+    /// `bytes` must stay valid and unchanged until the copy has run ([`Device::upload_async`]).
+    pub unsafe fn fill_rows_async(&mut self, first_row: usize, bytes: &[u8], stream: &Stream) -> Result<()> {
+        let device = self.gpu.device.clone();
+        let (buffer, at) = self.rows_range(first_row, bytes)?;
+        // SAFETY: the caller keeps `bytes` until the stream has run the copy.
+        unsafe { device.upload_async(bytes, buffer, at, stream) }
+    }
+
     /// Copies a matrix that stays in CPU memory to the GPU for one use (a streamed matrix): as [`GpuWeights::upload`], but into working memory of the GPU's
     /// staging pool, outside the budget for weights, which is given back when the result is dropped. The
     /// copy has finished when this returns.
@@ -1291,6 +1368,87 @@ impl GpuWeights {
             gpu: Arc::clone(gpu),
             buffer: WeightsMemory::Staged(pooled),
             len: bytes.len(),
+            kernels,
+            dtype,
+            row_bytes,
+            cols,
+            _reservation: None,
+        }))
+    }
+
+    /// [`GpuWeights::stage`] of several runs of rows, laid one after another: the weights are `runs`' rows in
+    /// order, as if they were one matrix (the experts of a mixture that a store on the GPU does not hold, from
+    /// wherever they lie in the tensor). The copies have finished when this returns.
+    ///
+    /// # Errors
+    ///
+    /// As for `stage`.
+    pub fn stage_runs(
+        gpu: &Arc<Gpu>,
+        dtype: DTypeId,
+        runs: &[&[u8]],
+        row_bytes: usize,
+        cols: usize,
+    ) -> Result<Option<Self>> {
+        let Some(kernels) = gpu.kernels.get(dtype)? else { return Ok(None) };
+        let whole_rows = row_bytes > 0 && runs.iter().all(|r| r.len().is_multiple_of(row_bytes));
+        if !whole_rows || tensmath::quant::value_count(dtype, row_bytes) != Some(cols) {
+            return Ok(None);
+        }
+        let len: usize = runs.iter().map(|r| r.len()).sum();
+        let mut pooled = gpu.take_staging(len + WEIGHTS_SPARE)?;
+        let mut at = 0;
+        for run in runs {
+            gpu.device.upload(run, pooled.buffer_mut(), at)?;
+            at += run.len();
+        }
+        Ok(Some(GpuWeights {
+            gpu: Arc::clone(gpu),
+            buffer: WeightsMemory::Staged(pooled),
+            len,
+            kernels,
+            dtype,
+            row_bytes,
+            cols,
+            _reservation: None,
+        }))
+    }
+
+    /// [`GpuWeights::stage_runs`] with the copies queued on `stream`: the kernels that read the result must wait for
+    /// an event recorded on `stream` after this call.
+    ///
+    /// # Errors
+    ///
+    /// As for `stage`.
+    ///
+    /// # Safety
+    ///
+    /// Every run must stay valid and unchanged until `stream` has run its copy.
+    pub unsafe fn stage_runs_async(
+        gpu: &Arc<Gpu>,
+        dtype: DTypeId,
+        runs: &[&[u8]],
+        row_bytes: usize,
+        cols: usize,
+        stream: &Stream,
+    ) -> Result<Option<Self>> {
+        let Some(kernels) = gpu.kernels.get(dtype)? else { return Ok(None) };
+        let whole_rows = row_bytes > 0 && runs.iter().all(|r| r.len().is_multiple_of(row_bytes));
+        if !whole_rows || tensmath::quant::value_count(dtype, row_bytes) != Some(cols) {
+            return Ok(None);
+        }
+        let len: usize = runs.iter().map(|r| r.len()).sum();
+        let mut pooled = gpu.take_staging(len + WEIGHTS_SPARE)?;
+        let mut at = 0;
+        for run in runs {
+            // SAFETY: the caller keeps `run` until the stream has run the copy.
+            unsafe { gpu.device.upload_async(run, pooled.buffer_mut(), at, stream) }?;
+            at += run.len();
+        }
+        Ok(Some(GpuWeights {
+            gpu: Arc::clone(gpu),
+            buffer: WeightsMemory::Staged(pooled),
+            len,
             kernels,
             dtype,
             row_bytes,
@@ -2467,6 +2625,69 @@ pub(crate) mod tests {
                 .map(|r| dot_reference(&reference(dtype, &bytes[r * row_bytes..(r + 1) * row_bytes]), &x))
                 .collect();
             assert_same_bits(&format!("{name}, {rows} rows"), &got, &want);
+        }
+    }
+
+    /// Weights reserved and then filled a run of rows at a time, on return and on a second stream, and filled
+    /// again over rows already set, are the weights copied whole: each row's products have the same bits.
+    #[test]
+    fn weights_filled_in_runs_are_the_weights_uploaded_whole() {
+        let Some((gpu, _guard)) = gpu() else { return };
+        const COLS: usize = 512;
+        for (i, (dtype, name)) in FORMATS.into_iter().enumerate() {
+            let (rows, cut) = (24, 9);
+            let (unit_bytes, unit_values) = unit(dtype);
+            let row_bytes = COLS / unit_values * unit_bytes;
+            let mut bytes = noise(1300 + i as u64, rows * row_bytes);
+            tame_scales(dtype, &mut bytes);
+            let whole = GpuWeights::upload(&gpu, dtype, &bytes, row_bytes, COLS).unwrap().expect("a kernel");
+            let mut runs = GpuWeights::reserve(&gpu, dtype, row_bytes, COLS, rows).unwrap().expect("a kernel");
+            // Other rows first, where the last run will go: a slot filled again holds the later rows alone.
+            runs.fill_rows(cut, &bytes[..(rows - cut) * row_bytes]).unwrap();
+            runs.fill_rows(0, &bytes[..cut * row_bytes]).unwrap();
+            let copies = gpu.device().new_stream().unwrap();
+            // SAFETY: `bytes` lives until the stream is synchronised below.
+            unsafe { runs.fill_rows_async(cut, &bytes[cut * row_bytes..], &copies) }.unwrap();
+            copies.synchronize().unwrap();
+            let x: Vec<f32> = noise(78, COLS).iter().map(|&b| (f32::from(b) - 127.0) / 64.0).collect();
+            let got = runs.products(0, rows, &x, 1, Precision::Exact).unwrap();
+            let want = whole.products(0, rows, &x, 1, Precision::Exact).unwrap();
+            assert_same_bits(&format!("{name}, filled in runs"), &got, &want);
+            // Rows that are not whole, or past the end, are refused; so is a staged copy.
+            assert!(runs.fill_rows(rows - 1, &bytes[..2 * row_bytes]).is_err(), "{name}: past the end");
+            assert!(runs.fill_rows(0, &bytes[..row_bytes - 1]).is_err(), "{name}: part of a row");
+        }
+    }
+
+    /// Weights staged from several runs of rows, on return and on a second stream, are those runs as one matrix:
+    /// each row's products have the bits of the same rows uploaded whole.
+    #[test]
+    fn weights_staged_from_runs_are_the_runs_as_one_matrix() {
+        let Some((gpu, _guard)) = gpu() else { return };
+        const COLS: usize = 512;
+        for (i, (dtype, name)) in FORMATS.into_iter().enumerate() {
+            let rows = 24;
+            let (unit_bytes, unit_values) = unit(dtype);
+            let row_bytes = COLS / unit_values * unit_bytes;
+            let mut bytes = noise(1500 + i as u64, rows * row_bytes);
+            tame_scales(dtype, &mut bytes);
+            // Rows 3..7, 12, and 18..24 of the matrix, in that order.
+            let picked = [3..7, 12..13, 18..24];
+            let runs: Vec<&[u8]> = picked.iter().map(|r| &bytes[r.start * row_bytes..r.end * row_bytes]).collect();
+            let joined: Vec<u8> = runs.concat();
+            let whole = GpuWeights::upload(&gpu, dtype, &joined, row_bytes, COLS).unwrap().expect("a kernel");
+            let x: Vec<f32> = noise(79, COLS).iter().map(|&b| (f32::from(b) - 127.0) / 64.0).collect();
+            let want = whole.products(0, 11, &x, 1, Precision::Exact).unwrap();
+            let staged = GpuWeights::stage_runs(&gpu, dtype, &runs, row_bytes, COLS).unwrap().expect("a kernel");
+            let got = staged.products(0, 11, &x, 1, Precision::Exact).unwrap();
+            assert_same_bits(&format!("{name}, staged from runs"), &got, &want);
+            let copies = gpu.device().new_stream().unwrap();
+            // SAFETY: `bytes` lives until the stream is synchronised below.
+            let queued = unsafe { GpuWeights::stage_runs_async(&gpu, dtype, &runs, row_bytes, COLS, &copies) };
+            let queued = queued.unwrap().expect("a kernel");
+            copies.synchronize().unwrap();
+            let got = queued.products(0, 11, &x, 1, Precision::Exact).unwrap();
+            assert_same_bits(&format!("{name}, staged from runs on a stream"), &got, &want);
         }
     }
 

@@ -1,5 +1,13 @@
 # Changes
 
+## 0.3.1
+
+- Weights filled and staged in parts. `GpuWeights::reserve` makes resident weights of a given shape with their
+  memory unwritten, and `fill_rows` (`fill_rows_async` on a stream of the caller's) writes whole rows into them:
+  a store whose rows are replaced while the rest is in use. `GpuWeights::stage_runs` (`stage_runs_async`) stages
+  several runs of a tensor's rows one after another as one matrix, in one piece of the staging memory. Products of
+  either are those of the same rows uploaded whole, bit for bit (tests for every format).
+
 ## 0.3.0
 
 - Builds with tensmath 0.2.0. Q4_1 and Q5_1 in the fast mode, as tensmath 0.2.0 defines them: their activations packed as Q8_1 on the GPU
