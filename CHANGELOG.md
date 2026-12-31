@@ -1,5 +1,13 @@
 # Changes
 
+## 0.3.2
+
+- `Gpu::gather_packed` and `Gpu::gather_packed_fp4`: rows packed once, copied to where each expert of a mixture reads
+  them (`gather_words`); the bytes that packing the copies gives (tests for every packing). On an RTX 5060 Ti a prompt
+  of 3,900 tokens in tensrun's fast mode: Qwen3-30B-A3B (8 experts a token) 2,996 -> 3,480 tokens/s, gpt-oss-20b (4)
+  5,147 -> 5,423.
+- `Device::copy_within`: bytes of a buffer copied to another place in it.
+
 ## 0.3.1
 
 - Weights filled and staged in parts. `GpuWeights::reserve` makes resident weights of a given shape with their

@@ -571,6 +571,28 @@ impl Device {
         self.shared.check("copying within the GPU", code)
     }
 
+    /// Copies `len` bytes of `buffer` from byte `from` to byte `to` of the same buffer, in order with the default stream's
+    /// work.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Device::copy`].
+    ///
+    /// # Panics
+    ///
+    /// If the two ranges overlap, whose result the driver does not define (a caller's error).
+    pub fn copy_within(&self, buffer: &mut GpuBuffer, from: usize, to: usize, len: usize) -> Result<()> {
+        assert!(len == 0 || from.abs_diff(to) >= len, "a copy between ranges that overlap");
+        let (source, target) = (self.address(buffer, from, len)?, self.address(buffer, to, len)?);
+        if len == 0 {
+            return Ok(());
+        }
+        self.shared.current()?;
+        // SAFETY: both ranges lie inside `buffer`'s memory (checked by `address`) and do not overlap (asserted).
+        let code = unsafe { (self.shared.driver.memcpy_device_to_device)(target, source, len) };
+        self.shared.check("copying between GPU buffers", code)
+    }
+
     /// Sets bytes `offset .. offset + len` of `dst` to 0.
     ///
     /// # Errors
@@ -1332,6 +1354,9 @@ mod tests {
         gpu.download(&b, 0, &mut got_b).unwrap();
         assert_eq!(got_a, [0, 0, 3, 4, 5, 6, 7, 8]);
         assert_eq!(got_b, [0, 0, 0, 0, 3, 4, 5, 0]);
+        gpu.copy_within(&mut b, 4, 1, 3).unwrap();
+        gpu.download(&b, 0, &mut got_b).unwrap();
+        assert_eq!(got_b, [0, 3, 4, 5, 3, 4, 5, 0]);
         gpu.synchronize().unwrap();
     }
 

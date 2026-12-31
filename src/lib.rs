@@ -2988,6 +2988,31 @@ pub(crate) mod tests {
         }
     }
 
+    /// Rows packed once and gathered (`Gpu::gather_packed`) are the bytes of packing the gathered rows.
+    #[test]
+    fn gathered_packed_rows_are_the_rows_packed_again() {
+        let Some((gpu, _guard)) = gpu() else { return };
+        let (n, cols) = (5, 768);
+        let x: Vec<f32> = noise(78, n * cols).iter().map(|&b| (f32::from(b) - 127.5) / 13.0).collect();
+        let idx = [4u32, 0, 0, 3, 1, 2, 4];
+        let again: Vec<f32> = idx.iter().flat_map(|&r| x[r as usize * cols..][..cols].to_vec()).collect();
+        let on_gpu = |v: &[f32]| {
+            let mut b = gpu.device.allocate(4 * v.len()).unwrap();
+            gpu.device.upload(f32_bytes(v), &mut b, 0).unwrap();
+            b
+        };
+        // From an element that is not the first.
+        let bits: Vec<f32> = [9, 9].iter().chain(&idx).map(|&i| f32::from_bits(i)).collect();
+        let (x, again, idx_gpu) = (on_gpu(&x), on_gpu(&again), on_gpu(&bits));
+        for packing in [fast::Packing::Q8_0, fast::Packing::Q8K, fast::Packing::Q8_1] {
+            let once = gpu.pack(&x, 0, n, cols, packing).unwrap();
+            let got = gpu.gather_packed(&once, &idx_gpu, 2, idx.len()).unwrap().download(&gpu).unwrap();
+            let want = gpu.pack(&again, 0, idx.len(), cols, packing).unwrap().download(&gpu).unwrap();
+            assert_eq!(got.0, want.0, "{packing:?} values");
+            assert_same_bits(&format!("{packing:?} scales"), &got.1, &want.1);
+        }
+    }
+
     /// One token's products with two or three matrices in one launch (`Gpu::product_one_parts`,
     /// `Gpu::product_fast_parts`) give the bits of one launch each, for every format and kernel kind (one,
     /// quad, octo), with rows of different counts, biases and scales; and parts that cannot share a launch

@@ -147,6 +147,8 @@ pub struct OpsKernels {
     pub rms_norm_two: Function,
     /// `rms_norm_pair_add` of ops.cu.
     pub rms_norm_pair_add: Function,
+    /// Packed rows copied by index (`Gpu::gather_packed`).
+    pub gather_words: Function,
     /// deepseek2's reshaping (`Gpu::copy_cols`).
     pub copy_cols: Function,
     /// gpt-oss's activation, with its experts' gate and up biases (`Gpu::swiglu_oai`).
@@ -199,6 +201,7 @@ impl OpsKernels {
             rms_norm_parts: f("rms_norm_parts")?,
             rms_norm_two: f("rms_norm_two")?,
             rms_norm_pair_add: f("rms_norm_pair_add")?,
+            gather_words: f("gather_words")?,
             copy_cols: f("copy_cols")?,
             swiglu_oai: f("swiglu_oai")?,
             sigmoid_mul: f("sigmoid_mul")?,
@@ -1619,6 +1622,44 @@ impl Gpu {
     /// As for [`Gpu::rms_norm`].
     pub fn silu_mul(&self, o: &mut GpuBuffer, o_at: usize, z: &GpuBuffer, z_at: usize, count: usize) -> Result<()> {
         self.pairwise(&self.ops.silu_mul, o, o_at, z, z_at, count)
+    }
+
+    /// Row `r` of `dst`, from byte `dst_at`, is row `idx[r]` of the `src_rows` rows of `src` from byte `src_at`: `width`
+    /// bytes a row (whole words), `rows` rows; `idx` holds u32 from element `idx_at`, each below `src_rows`, which the
+    /// caller promises.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gather_words(
+        &self,
+        src: &GpuBuffer,
+        src_at: usize,
+        src_rows: usize,
+        dst: &mut GpuBuffer,
+        dst_at: usize,
+        idx: &GpuBuffer,
+        idx_at: usize,
+        rows: usize,
+        width: usize,
+    ) -> Result<()> {
+        debug_assert!(width.is_multiple_of(4) && src_at.is_multiple_of(4) && dst_at.is_multiple_of(4));
+        src.check_range(src_at, src_rows * width)?;
+        dst.check_range(dst_at, rows * width)?;
+        idx.check_range(4 * idx_at, 4 * rows)?;
+        let count = rows * width / 4;
+        if count == 0 {
+            return Ok(());
+        }
+        let mut arguments = [
+            KernelArg::InAt(src, src_at),
+            KernelArg::OutAt(dst, dst_at),
+            KernelArg::InAt(idx, 4 * idx_at),
+            KernelArg::U32(u32_of(width / 4)?),
+            KernelArg::U64(count as u64),
+        ];
+        // SAFETY: gather_words(const u32* src, u32* dst, const u32* idx, u32 width, u64 count), a thread a word: it reads
+        // idx[0 .. rows] and words of rows idx[r] of src, and writes dst[0 .. count], all inside the buffers (checked above)
+        // as long as every index is below src_rows, which the caller promises.
+        unsafe { self.ops.gather_words.launch(grid(count)?, [BLOCK, 1, 1], &mut arguments) }?;
+        Ok(())
     }
 
     /// `a = a * b`, `count` values, in place on `a` (lfm2's short convolution).

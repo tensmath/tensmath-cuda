@@ -458,6 +458,13 @@ extern "C" __global__ void copy_cols(const float* src, u64 src_stride, u64 src_c
     dst[r * dst_stride + dst_col + j] = j < width ? src[(r / src_div) * src_stride + src_col + j] : 0.0f;
 }
 
+// Rows of packed activations copied to where each expert of a mixture reads them: row r of dst is row idx[r] of src,
+// `width` words of 4 bytes a row, `count` words in all. A token's row is packed once and copied for each of its experts.
+extern "C" __global__ void gather_words(const u32* src, u32* dst, const u32* idx, u32 width, u64 count) {
+    u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) dst[i] = src[(u64)idx[i / width] * width + i % width];
+}
+
 // A linear-attention block's last gate: o = o * silu(z), in place on o; silu(z) = z / (1 + exp(-z)).
 extern "C" __global__ void silu_mul(float* o, const float* z, u64 count) {
     u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;

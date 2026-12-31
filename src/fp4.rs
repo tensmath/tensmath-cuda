@@ -255,6 +255,27 @@ impl Gpu {
         Ok(())
     }
 
+    /// [`Gpu::gather_packed`] for rows packed for the 4-bit products.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Gpu::gather_packed`].
+    pub fn gather_packed_fp4(
+        &self,
+        packed: &PackedFp4,
+        idx: &GpuBuffer,
+        idx_at: usize,
+        rows: usize,
+    ) -> Result<PackedFp4> {
+        let (cols, stride) = (packed.cols, packed.scale_stride());
+        let mut buffer = self.scratch((rows * (cols / 2 + stride) + 4 * rows).div_ceil(4))?;
+        let (from, to) = (packed.buffer.buffer(), buffer.buffer_mut());
+        self.gather_words(from, 0, packed.n, to, 0, idx, idx_at, rows, cols / 2)?;
+        self.gather_words(from, packed.scales_at(), packed.n, to, rows * cols / 2, idx, idx_at, rows, stride)?;
+        self.gather_words(from, packed.rows_at(), packed.n, to, rows * (cols / 2 + stride), idx, idx_at, rows, 4)?;
+        Ok(PackedFp4 { buffer, dtype: packed.dtype, n: rows, cols })
+    }
+
     /// The 4-bit products of a mixture's experts for many tokens, all in one launch (`linear_fp4_moe_<format>`): for
     /// each run `(e, first, m)` of `runs`, rows `row_offset .. row_offset + rows` of expert `e` (whose rows start at
     /// `e * expert_rows`) with packed rows `first .. first + m`, written token by token into `dst`, row `first + t` of
@@ -534,6 +555,35 @@ mod tests {
             assert_eq!(&codes[t * cols / 2..(t + 1) * cols / 2], &want_codes[..], "row {t}: codes");
             assert_eq!(&scales[t * cols / 32..(t + 1) * cols / 32], &want_exps[..], "row {t}: exponents");
             assert_eq!(rows[t], 1.0, "row {t}: row scale");
+        }
+    }
+
+    /// Rows packed once and gathered are the bytes of packing the gathered rows.
+    #[test]
+    fn gathered_rows_are_the_rows_packed_again() {
+        let Some((gpu, _guard)) = crate::testing::gpu() else { return };
+        if !fp4_gpu(&gpu) {
+            return;
+        }
+        let (n, cols) = (5, 192);
+        let x: Vec<f32> = (0..n * cols).map(|i| ((i * 7919 % 1013) as f32 - 506.0) / 90.0).collect();
+        let idx = [4u32, 0, 0, 3, 1, 2, 4];
+        let again: Vec<f32> = idx.iter().flat_map(|&r| x[r as usize * cols..][..cols].to_vec()).collect();
+        let on_gpu = |v: &[f32]| {
+            let bytes: Vec<u8> = v.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut b = gpu.device.allocate(bytes.len()).unwrap();
+            gpu.device.upload(&bytes, &mut b, 0).unwrap();
+            b
+        };
+        let bits: Vec<f32> = [9, 9].iter().chain(&idx).map(|&i| f32::from_bits(i)).collect();
+        let (x, again, idx_gpu) = (on_gpu(&x), on_gpu(&again), on_gpu(&bits));
+        for dtype in [DTypeId::GgmlNvfp4, DTypeId::GgmlMxfp4] {
+            let once = gpu.pack_fp4(&x, 0, n, cols, dtype).unwrap();
+            let got = gpu.gather_packed_fp4(&once, &idx_gpu, 2, idx.len()).unwrap().download(&gpu).unwrap();
+            let want = gpu.pack_fp4(&again, 0, idx.len(), cols, dtype).unwrap().download(&gpu).unwrap();
+            assert_eq!((got.0, got.1), (want.0, want.1), "{dtype:?}");
+            let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&got.2), bits(&want.2), "{dtype:?}");
         }
     }
 

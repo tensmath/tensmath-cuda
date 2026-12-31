@@ -814,6 +814,24 @@ impl Gpu {
         Ok(Packed { buffer, packing, n, cols, d_at })
     }
 
+    /// `rows` packed rows of which row `r` is row `idx[r]` of `packed` (u32 indices from element `idx_at` of `idx`, each a
+    /// row of `packed`, which the caller promises): the bytes that packing copies of those rows gives. For a mixture,
+    /// whose tokens each go to several experts: a token's row is packed once.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfMemory`] if the GPU is out of memory; [`Error::OutOfBounds`] if `idx` is short.
+    pub fn gather_packed(&self, packed: &Packed, idx: &GpuBuffer, idx_at: usize, rows: usize) -> Result<Packed> {
+        let (packing, cols) = (packed.packing, packed.cols);
+        let d_at = (rows * cols).div_ceil(16) * 16;
+        let scales = 4 * (cols / packing.block()) * scale_floats(packing);
+        let mut buffer = self.scratch((d_at + (rows * scales).max(4)).div_ceil(4))?;
+        let (from, to) = (packed.buffer.buffer(), buffer.buffer_mut());
+        self.gather_words(from, 0, packed.n, to, 0, idx, idx_at, rows, cols)?;
+        self.gather_words(from, packed.d_at, packed.n, to, d_at, idx, idx_at, rows, scales)?;
+        Ok(Packed { buffer, packing, n: rows, cols, d_at })
+    }
+
     /// The swiglu of `n` rows of `cols` gate values `g` (from element `g_at`) and up values `u` (from `u_at`), packed for
     /// the fast mode in one pass (`swiglu_pack_q8_k` / `swiglu_pack_q8_0`): the same bytes as [`Gpu::gate`] then
     /// [`Gpu::pack`], without writing the gated values. `g` is left as it was.
