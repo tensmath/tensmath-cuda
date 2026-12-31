@@ -112,7 +112,8 @@ pub(super) fn packing_for(dtype: DTypeId) -> Option<Packing> {
         | DTypeId::GgmlQ8_0
         | DTypeId::GgmlMxfp4
         | DTypeId::GgmlNvfp4
-        | DTypeId::GgmlIq4Nl => Some(Packing::Q8_0),
+        | DTypeId::GgmlIq4Nl
+        | DTypeId::GgmlQ2_0 => Some(Packing::Q8_0),
         DTypeId::GgmlQ4K
         | DTypeId::GgmlQ5K
         | DTypeId::GgmlQ6K

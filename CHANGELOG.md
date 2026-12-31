@@ -1,5 +1,11 @@
 # Changes
 
+## 0.3.3
+
+- Q2_0's fast products are integer products, as tensmath 0.2.1 defines them: one to a few tokens (`linear_fast_q2_0`) and many on the tensor
+  cores (`linear_mma_q2_0`, tensmath's bits), a mixture's experts among both. They were the exact product with rounded activations. On an
+  RTX 5060 Ti one token's product of 8192 x 2048 takes 13 us where it took 49, its weights read at 373 GB/s.
+
 ## 0.3.2
 
 - `Gpu::gather_packed` and `Gpu::gather_packed_fp4`: rows packed once, copied to where each expert of a mixture reads

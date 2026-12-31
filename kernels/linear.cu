@@ -2618,6 +2618,62 @@ DEFINE_FAST_Q4Q5(q5_0, 22, 6, 1, 16)
 DEFINE_FAST_MIN(q4_1, 20, 4, 0)
 DEFINE_FAST_MIN(q5_1, 24, 8, 1)
 
+// Byte `i` of `codes` (four 2-bit codes, the first in the low bits) as four signed bytes, each the code less 1: the code's
+// byte plus 0x7F never carries into the next, and its top bit turned gives -1, 0, 1, 2.
+static __device__ __forceinline__ u32 q2_0_bytes(u32 codes, u32 i) {
+    u32 v = (codes >> (8 * i)) & 255u;
+    v = (v | (v << 12)) & 0x000F000Fu;
+    v = (v | (v << 6)) & 0x03030303u;
+    return (v + 0x7F7F7F7Fu) ^ 0x80808080u;
+}
+
+// Q2_0 x Q8_0: blocks of 64 values (18 bytes: an f16 scale, 16 code bytes, value j in bits 2 (j % 4) of byte j / 4), two lanes to a
+// block, lane h its values 32 h .., so that a warp reads 16 blocks, 288 bytes in a row, per step: dw * da * (sum of w * a) for each
+// packed block of 32. A block starts at an even byte: a lane reads the three whole words around its eight code bytes (at most 4 bytes
+// past them: the matrix's, or the 16 spare bytes after it), and asks for its next block's before it decodes this one's.
+template <u32 TOK>
+static __device__ __forceinline__ void fast_q2_0(FAST_ARGS) {
+    FAST_ROW
+    const u32 h = lane % 2, blocks = cols / 64;
+    u32 blk = lane / 2;
+    struct Raw {
+        u32 v[3], d;
+    };
+    auto fetch = [&](u32 k) {
+        const u8* b = row + 18ull * k;
+        const u32* p = (const u32*)((u64)(b + 2 + 8 * h) & ~3ull);
+        return Raw{{__ldcs(p), __ldcs(p + 1), __ldcs(p + 2)}, (u32)__ldcs((const u16*)b)};
+    };
+    Raw now, next;
+    if (blk < blocks) now = fetch(blk);
+    for (; blk < blocks; blk += 16) {
+        if (blk + 16 < blocks) next = fetch(blk + 16);
+        bool half = ((u64)(row + 18ull * blk + 2 + 8 * h) & 2ull) != 0;
+        u32 c0 = half ? ((now.v[0] >> 16) | (now.v[1] << 16)) : now.v[0];
+        u32 c1 = half ? ((now.v[1] >> 16) | (now.v[2] << 16)) : now.v[1];
+        int w[8];
+#pragma unroll
+        for (u32 i = 0; i < 4; i++) w[i] = (int)q2_0_bytes(c0, i), w[4 + i] = (int)q2_0_bytes(c1, i);
+        float dw = half_to_float(now.d);
+        FOR_TOKENS(32)
+            const int4* a = (const int4*)(qt + 64ull * blk + 32 * h);
+            int4 a0 = a[0], a1 = a[1];
+            int s = dp4a(w[0], a0.x, 0);
+            s = dp4a(w[1], a0.y, s);
+            s = dp4a(w[2], a0.z, s);
+            s = dp4a(w[3], a0.w, s);
+            s = dp4a(w[4], a1.x, s);
+            s = dp4a(w[5], a1.y, s);
+            s = dp4a(w[6], a1.z, s);
+            s = dp4a(w[7], a1.w, s);
+            acc[t] += dw * dt[2 * blk + h] * (float)s;
+        }
+        now = next;
+    }
+    FAST_END
+}
+FAST_ENTRIES(q2_0)
+
 // Four MXFP4 codes (one in each byte, 0..15) as their four KVALUES_FP4 values, signed bytes: the magnitudes
 // 0, 1, 2, 3 | 4, 6, 8, 12 and their negations picked by byte permutes, the code's bit 3 choosing the sign.
 static __device__ __forceinline__ u32 mxfp4_bytes(u32 q) {

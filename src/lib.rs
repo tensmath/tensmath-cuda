@@ -155,7 +155,7 @@ pub const HEADERS: [(&str, &str); 3] = [
 fn mma_ptx(name: &str) -> Option<&'static str> {
     (ptx_by_name!("mma":
         "q4_0", "q5_0", "q8_0", "q4_k", "q5_k", "q6_k", "q3_k", "iq4_xs", "iq4_nl", "q2_k", "iq2_xxs", "iq2_xs",
-        "iq2_s", "iq3_xxs", "iq3_s", "iq1_s", "iq1_m", "tq1_0", "tq2_0", "mxfp4", "nvfp4", "q4_1", "q5_1"
+        "iq2_s", "iq3_xxs", "iq3_s", "iq1_s", "iq1_m", "tq1_0", "tq2_0", "mxfp4", "nvfp4", "q4_1", "q5_1", "q2_0"
     ))(name)
 }
 
@@ -3202,6 +3202,7 @@ pub(crate) mod tests {
             DTypeId::GgmlIq1M,
             DTypeId::GgmlTq1_0,
             DTypeId::GgmlTq2_0,
+            DTypeId::GgmlQ2_0,
         ]
         .into_iter()
         .enumerate()
@@ -3527,6 +3528,7 @@ pub(crate) mod tests {
                 DTypeId::GgmlIq1M,
                 DTypeId::GgmlTq1_0,
                 DTypeId::GgmlTq2_0,
+                DTypeId::GgmlQ2_0,
             ] {
                 let (unit_bytes, unit_values) = unit(dtype);
                 let row_bytes = cols / unit_values * unit_bytes;
@@ -3600,6 +3602,7 @@ pub(crate) mod tests {
                 DTypeId::GgmlIq1M,
                 DTypeId::GgmlTq1_0,
                 DTypeId::GgmlTq2_0,
+                DTypeId::GgmlQ2_0,
             ]
             .into_iter()
             .enumerate()
@@ -3864,13 +3867,18 @@ pub(crate) mod tests {
             DTypeId::GgmlIq1M,
             DTypeId::GgmlTq1_0,
             DTypeId::GgmlTq2_0,
+            DTypeId::GgmlQ2_0,
         ]
         .into_iter()
         .enumerate()
         {
             let (unit_bytes, unit_values) = unit(dtype);
             // A row of whole chunks, and for the 32-value formats one that ends inside a chunk (11 blocks).
-            let widths: &[usize] = if unit_values == 32 { &[256, 352] } else { &[256] };
+            let widths: &[usize] = match unit_values {
+                32 => &[256, 352],
+                64 => &[256, 320],
+                _ => &[256],
+            };
             for &cols in widths {
                 let row_bytes = cols / unit_values * unit_bytes;
                 let mut bytes = noise(1700 + i as u64 + cols as u64, n_expert * expert_rows * row_bytes);
@@ -3968,6 +3976,7 @@ pub(crate) mod tests {
             DTypeId::GgmlIq1M,
             DTypeId::GgmlTq1_0,
             DTypeId::GgmlTq2_0,
+            DTypeId::GgmlQ2_0,
         ]
         .into_iter()
         .enumerate()
@@ -3976,7 +3985,11 @@ pub(crate) mod tests {
             // Whole chunks of 128, and for the 32-value formats rows that end inside a chunk: 704 (2 blocks in
             // the last), 864 and 800 (3 and 1, and an odd number of blocks, so that every other row is only
             // 2-byte aligned).
-            let widths: &[usize] = if unit_values == 32 { &[768, 704, 864, 800] } else { &[768] };
+            let widths: &[usize] = match unit_values {
+                32 => &[768, 704, 864, 800],
+                64 => &[768, 704, 832],
+                _ => &[768],
+            };
             for &cols in widths {
                 let row_bytes = cols / unit_values * unit_bytes;
                 let mut bytes = noise(900 + i as u64 + cols as u64, rows * row_bytes);
@@ -4186,6 +4199,7 @@ pub(crate) mod tests {
             DTypeId::GgmlIq1M,
             DTypeId::GgmlTq1_0,
             DTypeId::GgmlTq2_0,
+            DTypeId::GgmlQ2_0,
         ] {
             let (unit_bytes, unit_values) = unit(dtype);
             let row_bytes = cols / unit_values * unit_bytes;

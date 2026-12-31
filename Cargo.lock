@@ -154,9 +154,9 @@ dependencies = [
 
 [[package]]
 name = "tensmath"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "642c8451c68bc730f7696d397c40b16b5c05d1880b96e8d7ffa442c45aec83bb"
+checksum = "007519c40f39a22859003c9dcbf83a3e855d05e349296b899650d04b88f39538"
 dependencies = [
  "half",
  "libc",
@@ -165,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "tensmath-cuda"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "half",
  "libloading",

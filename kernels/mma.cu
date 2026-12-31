@@ -14,6 +14,7 @@
 //   Q4_1, Q5_1, each block of 32:         I = sum q*a  (q the code)                y = fma(dw * da, I, fma(mw, sa, y))
 //                                         (Q8_1 packing: sa the packed block's sum)
 //   MXFP4, IQ4_NL, each block of 32:      the same as Q4_0 with w a table value
+//   Q2_0, each half of a block of 64:     the same as Q4_0 with w = q - 1 and dw the block's scale for both halves
 //   NVFP4, each sub-block of 16:          the same per 16 values with w a table value, dw ue4m3_half(d[s]), and
 //                                         da the scale of the packed block of 32 that holds the sub-block
 //   Q4_K, Q5_K, each block of 256:        I = sum over sub-blocks of 32: sc * sum q*a
@@ -91,6 +92,7 @@ typedef unsigned long long u64;
 #define WIDE_ROWS_q5_k 128
 #define WIDE_ROWS_q4_0 64
 #define WIDE_ROWS_q5_0 64
+#define WIDE_ROWS_q2_0 64
 #define WIDE_ROWS_q4_1 64
 #define WIDE_ROWS_q5_1 64
 #define WIDE_ROWS_q8_0 64
@@ -122,6 +124,7 @@ typedef unsigned long long u64;
 #define NARROW_BLOCKS_q4_0 4
 #define NARROW_BLOCKS_q5_0 4
 #define NARROW_BLOCKS_q8_0 3
+#define NARROW_BLOCKS_q2_0 4
 #define NARROW_BLOCKS_q4_1 4
 #define NARROW_BLOCKS_q5_1 4
 #define NARROW_BLOCKS_q4_k 4
@@ -425,6 +428,31 @@ template <u32 M> static __device__ __forceinline__ void store_q4_0(TilesM<M>& t,
                    minus((q1[2] >> 4) & 0x0F0F0F0Fu, o), minus((q1[3] >> 4) & 0x0F0F0F0Fu, o));
     t.wd[r][2 * p] = half_to_float(v[0] & 0xFFFFu);
     t.wd[r][2 * p + 1] = half_to_float(v[4] >> 16);
+}
+
+// Q2_0: blocks of 64 values in 18 bytes (an f16 scale, 16 code bytes, value j in bits 2 (j % 4) of byte j / 4), each value
+// the code less 1; a chunk is two blocks, part p block p: two of the tile's blocks of 32, with the same scale. A row's last
+// chunk may have one block (nb 2).
+static __device__ __forceinline__ void fetch_q2_0(const u8* row, u32 c, u32 p, u32 nb, u32* v) {
+    const u8* b = row + 36ull * c + 18 * p;
+    _Pragma("unroll") for (u32 k = 0; k < WORDS; k++) v[k] = 0;
+    if (nb > 2 * p) bytes_at<18>(b, v);
+}
+// Byte `i` of `codes`, four 2-bit codes, as four signed bytes, each the code less 1 (linear.cu's q2_0_bytes).
+static __device__ __forceinline__ u32 q2_0_bytes(u32 codes, u32 i) {
+    u32 v = (codes >> (8 * i)) & 255u;
+    v = (v | (v << 12)) & 0x000F000Fu;
+    v = (v | (v << 6)) & 0x03030303u;
+    return (v + 0x7F7F7F7Fu) ^ 0x80808080u;
+}
+template <u32 M> static __device__ __forceinline__ void store_q2_0(TilesM<M>& t, u32 r, u32 c, u32 p, const u32* v) {
+#pragma unroll
+    for (u32 k = 0; k < 4; k++) {
+        u32 q = (v[k] >> 16) | (v[k + 1] << 16);
+        *(uint4*)&t.wt[r][64 * p + 16 * k] =
+            make_uint4(q2_0_bytes(q, 0), q2_0_bytes(q, 1), q2_0_bytes(q, 2), q2_0_bytes(q, 3));
+    }
+    t.wd[r][2 * p] = t.wd[r][2 * p + 1] = half_to_float(v[0] & 0xFFFFu);
 }
 
 // MXFP4: blocks of 17 bytes (an E8M0 scale, 16 code bytes); part p takes bytes 34 p .. 34 p + 34 of the
@@ -1413,6 +1441,7 @@ static __device__ __forceinline__ void mma_k16_u8s8(int* d, u32 a0, u32 a1, u32 
 
 DEFINE_MMA_BIASED(q4_0, 0, 1)
 DEFINE_MMA(q5_0, 0)
+DEFINE_MMA_BIASED(q2_0, 0, 1)
 DEFINE_MMA(q4_1, 6)
 DEFINE_MMA(q5_1, 6)
 DEFINE_MMA(q8_0, 0)
